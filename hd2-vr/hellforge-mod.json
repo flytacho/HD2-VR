@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "id": "local.hd2-vr",
+  "name": "HD2 VR",
+  "version": "0.33.1",
+  "description": "VR for HELLDIVERS 2 through OpenXR (beta). Turn HellForge's Sandbox off first: with it on the game cannot reach your headset. Both eyes drawn by the game, first person with head tracking, your arms and your gun on the controllers, weapons taken from your body, grenades and stratagems thrown by hand, a stratagem keypad and the mission map on your forearm, the HUD on a visor, the menus on a screen in your ship, cars and mechs from behind or from the seat. Needs a headset with Touch controllers and, for 3D, an NVIDIA RTX card. Keys: F1 HUD, F2 walking direction, F3 graphics level, F5 frame lock, F6 3D on or off, F7 first or third person, F9 recenter, F10 VR control on or off, F11 start VR by hand, F12 pictures for a report. Controls: the two pictures in the mod's folder. Settings: hd2vr.ini. Start with the README.",
+  "gameplay": false,
+  "coop": "per-player",
+  "code": {"dll": "hd2_vr.dll", "sdk": 17}
+}
