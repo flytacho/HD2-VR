@@ -5,6 +5,7 @@ HELLDIVERS 2 in VR, in first person, with your hands on the gun. It runs as a He
 This is a test version. It has been played on several PCs so far (RTX 4070 laptop, 3090, 4080 Super, 5060 Ti, 5070 Ti and an
 AMD RX 6800 XT; Quest 2, 3, 3S and Pro; over Virtual Desktop, SteamVR and Meta Quest Link), so what it does on yours is exactly
 what we want to know.
+Your donations keep me motivated ❤️ https://revolut.me/nitope
 
 **Download:** `hd2-vr-<version>.zip` from the [Releases](../../releases/latest) page of this project on GitHub, then follow
 [Install](#install).
