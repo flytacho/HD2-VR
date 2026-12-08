@@ -3,8 +3,7 @@
 HELLDIVERS 2 in VR, in first person, with your hands on the gun. It runs as a HellForge mod, through OpenXR.
 
 This is a test version. It has been played on several PCs so far (RTX 4070 laptop, 3090, 4080 Super, 5060 Ti, 5070 Ti and an
-AMD RX 6800 XT; Quest 2, 3, 3S and Pro; over Virtual Desktop, SteamVR and Meta Quest Link), so what it does on yours is exactly
-what we want to know.
+AMD RX 6800 XT; Quest 2, 3, 3S and Pro; over Virtual Desktop, SteamVR and Meta Quest Link.
 Your donations keep me motivated ❤️ https://revolut.me/nitope
 
 **Download:** `hd2-vr-<version>.zip` from the [Releases](../../releases/latest) page of this project on GitHub, then follow
@@ -28,7 +27,7 @@ Your donations keep me motivated ❤️ https://revolut.me/nitope
 ## Install
 
 1. Close the game.
-2. Unzip the mod's zip (`hd2-vr-0.33.1.zip`) into HellForge's `mods` folder (usually `Documents\HellForge\mods`), so that you get
+2. Unzip the mod's zip (`hd2-vr-X.XX.X.zip`) into HellForge's `mods` folder (usually `Documents\HellForge\mods`), so that you get
    `mods\hd2-vr` with this file in it. If you have an older version, delete its `hd2-vr` folder first.
 3. In HellForge's Settings, turn the **Sandbox** off. New installs have it on. Windows then keeps the game away from the
    headset's software: the game stays flat on the monitor, and the log says `XR_ERROR_FORM_FACTOR_UNAVAILABLE`. It makes no
@@ -79,30 +78,8 @@ wrist to your face. The mod leaves most of the game's other graphics options (sh
 and so on) as you set them, and lower ones help. It keeps the volumetric clouds at their highest quality and async compute off, because
 the two eyes only match that way, and depth of field and motion blur off.
 
-## What to test
 
-Please play one whole mission, from the war table to the extraction, then tell us:
-
-1. **3D on against 3D off (F6).** Stand still in a mission and look at something near and something far, then press F6
-   and look again. Which one looks right to you? Do the sizes of the gun, the Helldivers and the bugs feel real? Any
-   double edges, ghosts, or things that differ between your left and right eye? (Close one, then the other.)
-2. **The landing.** The drop should be in VR and first person should start in the pod. Does it ever stay on the flat
-   screen once you have landed?
-3. **The HUD (F1).** Can you read it, and is it in the way? Is anything missing that you need?
-4. **The war table and the hellpod.** Do you see your ship around the screen? Can you read everything on it?
-5. **A mech, a car, a gun emplacement.** Is the view from behind near enough, and does it ever end up inside a wall? Does the gun go
-   where you point? How do curves feel? Tell us about the tank: we could not try it.
-6. **The picture while you turn your head**: does anything shake, swim, flicker or leave a ghost? In the menus, or in a mission?
-   Press F5 and look again.
-7. **Things to use:** a terminal, a radar dish, a SAM site's valve, the SEAF artillery's shells, the extraction's code. Which one does
-   not work? The log says what the mod saw.
-8. **The extraction.** Does the Pelican's ride show as it should, and does the game survive it?
-9. **Walking (F2).** Which of the three ways feels right?
-10. **VR SETTINGS** in the game menu. Can you reach it and read it? Is a setting missing?
-11. **Guns.** Do the bullets go where the sight says, near and far, on every gun you try?
-12. **Comfort.** Did you feel ill, and at which moment?
-
-With each report, please send:
+If you want to collaborate with feedback, with each report, please send:
 
 - your graphics card, headset, how it is connected, and its refresh rate
 - the graphics level and the frame rate on the arm pad
@@ -113,12 +90,9 @@ With each report, please send:
 
 ## Known limits
 
-- What marks a place in the world (objectives, pings, names) is at the same place in both eyes, so it looks very far away.
 - The game's green laser runs from the muzzle to where the game's own aim ends, so it can sit a little beside your shots,
   most of all up close. LASER SIGHT red (VR SETTINGS) is drawn exactly along them.
-- The gun is always in the right hand: there is no left-handed mode yet.
-- The title, the launch film, the game's own menu and the time you are dead are on a flat screen in the dark. This is on
-  purpose.
+- The gun is always in the right hand, and granades in left hand (so everyone is mad) : there is no left-handed mode yet.
 - The ship around a menu's screen is one picture for both eyes.
 - READY UP (hold the menu button half a second) works once your stratagem slots are filled.
 - If something to use does not react to Y: tap Y twice. The controllers are a gamepad then, until you walk away or tap Y twice again.
