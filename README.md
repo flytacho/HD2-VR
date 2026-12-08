@@ -1,4 +1,4 @@
-# HD2 VR 0.33.1 (beta)
+# HD2 VR Open Beta
 
 HELLDIVERS 2 in VR, in first person, with your hands on the gun. It runs as a HellForge mod, through OpenXR.
 
