@@ -40,7 +40,7 @@ void XrFakeSetRate(int hz) { InterlockedExchange(&g_hz, hz < 10 ? 10 : hz > 240 
 
 static ID3D12Device* g_dev;
 static ID3D12CommandQueue* g_q;
-struct FakeChain { bool used; ID3D12Resource* img[3]; uint32_t w, h; int64_t format; uint32_t next, acquired; int released; };
+struct FakeChain { bool used; ID3D12Resource* img[3]; uint32_t w, h; int64_t format; uint32_t next, acquired; int released; uint32_t count; };
 static FakeChain g_chains[32];
 static char g_paths[64][96];
 static int g_pathCount;
@@ -101,6 +101,16 @@ static XrResult XRAPI_CALL fEnumerateInstanceExtensionProperties(const char*, ui
 {
     *count = 1;
     if (cap >= 1 && props) strcpy(props[0].extensionName, XR_KHR_D3D12_ENABLE_EXTENSION_NAME), props[0].extensionVersion = 1;
+    return XR_SUCCESS;
+}
+/* lab.ini fake_meta=1 (or "fakemeta 1"): Meta's PC runtime - its name, and a projection layer's picture laid over the eye's own view whatever
+ * field of view it says */
+static bool g_asMeta;
+void XrFakeMeta(bool on) { g_asMeta = on; LOG("lab: the stand-in %s", on ? "lays a picture over the eye's own view, as Meta's runtime does" : "shows a layer as it says"); }
+static XrResult XRAPI_CALL fGetInstanceProperties(XrInstance, XrInstanceProperties* p)
+{
+    strcpy(p->runtimeName, g_asMeta ? "Oculus" : "Lab stand-in");
+    p->runtimeVersion = XR_MAKE_VERSION(1, 0, 0);
     return XR_SUCCESS;
 }
 static XrResult XRAPI_CALL fCreateInstance(const XrInstanceCreateInfo*, XrInstance* out) { *out = (XrInstance)(uintptr_t)1; return XR_SUCCESS; }
@@ -253,10 +263,12 @@ static XrResult XRAPI_CALL fPollEvent(XrInstance, XrEventDataBuffer* e)
     c->time = NowNs();
     return XR_SUCCESS;
 }
+static float g_fakeFloor = 1.74f; /* lab "floor": how far the floor is under the middle of the room's space */
+void XrFakeFloor(float m) { g_fakeFloor = m; LOG("lab: the floor %.2f m down", (double)m); }
 static XrResult XRAPI_CALL fCreateReferenceSpace(XrSession, const XrReferenceSpaceCreateInfo* info, XrSpace* out)
 {
     if (g_spaceCount >= 32) return XR_ERROR_LIMIT_REACHED;
-    g_spaces[g_spaceCount] = {info->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_VIEW ? 1 : 0, 0, -1};
+    g_spaces[g_spaceCount] = {info->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_VIEW ? 1 : info->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE ? 3 : 0, 0, -1};
     *out = (XrSpace)(uintptr_t)(++g_spaceCount);
     return XR_SUCCESS;
 }
@@ -277,6 +289,7 @@ static XrResult XRAPI_CALL fLocateSpace(XrSpace space, XrSpace, XrTime, XrSpaceL
     XrPosef pose = {{0, 0, 0, 1}, {0, 0, 0}};
     V3 vel = {0, 0, 0};
     if (s.kind == 1) pose = in.head;
+    else if (s.kind == 3) pose.position.y = -g_fakeFloor;
     else if (s.kind == 2 && s.hand >= 0)
     {
         const char* n = ActionName((XrAction)(uintptr_t)s.action);
@@ -328,11 +341,13 @@ static XrResult XRAPI_CALL fEnumerateSwapchainFormats(XrSession, uint32_t cap, u
     for (uint32_t i = 0; i < 4 && i < cap && formats; i++) formats[i] = list[i];
     return XR_SUCCESS;
 }
+static int g_chainLimit = 16; /* SteamVR's: 16 swapchains a session and no more (lab.ini fake_swapchains) */
+void XrFakeChainLimit(int n) { g_chainLimit = n < 1 ? 1 : n > 32 ? 32 : n; }
 static XrResult XRAPI_CALL fCreateSwapchain(XrSession, const XrSwapchainCreateInfo* info, XrSwapchain* out)
 {
-    int slot = -1;
-    for (int i = 0; i < 32 && slot < 0; i++) if (!g_chains[i].used) slot = i;
-    if (slot < 0 || !g_dev) return XR_ERROR_LIMIT_REACHED;
+    int slot = -1, used = 0;
+    for (int i = 0; i < 32; i++) { if (g_chains[i].used) used++; else if (slot < 0) slot = i; }
+    if (slot < 0 || used >= g_chainLimit || !g_dev) return XR_ERROR_LIMIT_REACHED;
     FakeChain& c = g_chains[slot];
     c = FakeChain();
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
@@ -397,6 +412,7 @@ static XrResult XRAPI_CALL fReleaseSwapchainImage(XrSwapchain s, const XrSwapcha
     FakeChain* c = ChainOf(s);
     if (!c) return XR_ERROR_HANDLE_INVALID;
     c->released = (int)c->acquired;
+    c->count++;
     return XR_SUCCESS;
 }
 
@@ -527,8 +543,9 @@ static void CheckSubmitted(const XrCompositionLayerProjection* layer)
  * quads in their places - as two BMPs. Worked out here, a ray a pixel: the game's own snapshots hold no quad. */
 static volatile LONG g_viewWanted;
 static char g_viewPath[MAX_PATH];
+static float g_viewReach = 47;  /* degrees to each side of the picture "view" makes */
+void XrFakeReach(float deg) { g_viewReach = deg; }
 void XrFakeView(const char* path) { snprintf(g_viewPath, sizeof g_viewPath, "%s", path); InterlockedExchange(&g_viewWanted, 1); }
-bool XrFakeViewPending() { return g_viewWanted != 0; }
 
 struct Shot { FakeChain* chain; uint32_t* px; uint32_t w, h; bool bgr; };
 static bool ReadChain(FakeChain* c, Shot* out)
@@ -600,6 +617,85 @@ static void Sample4(const Shot& s, float x, float y, float out[4])
         out[3] += (float)(p >> 24) / 255.0f * w;
     }
 }
+/* lab "steady <n>": 12 x 12 spots of 16 x 16 pixels of each eye, of the next n pictures one after the other, into steady.bin - does
+ * anything flicker from one picture to the next? (n, then n * 2 * 144 * 256 pixels) */
+enum { SPOTS = 12, SPOT = 16, SPOT_BYTES = SPOT * 256, STEADY_EYE = SPOTS * SPOTS * SPOT_BYTES };
+static int g_steadyWanted, g_steadyDone;
+static uint32_t g_steadyLast;
+static ID3D12Resource* g_steadyBuf;
+static ID3D12CommandAllocator* g_steadyAlloc[256];
+static ID3D12GraphicsCommandList* g_steadyList;
+static ID3D12Fence* g_steadyFence;
+void XrFakeSteady(int n) { if (!g_steadyWanted) { g_steadyDone = 0; g_steadyWanted = n < 2 ? 2 : n > 256 ? 256 : n; } }
+static void Steady(const XrCompositionLayerProjection* layer)
+{
+    if (!g_steadyWanted || !layer || layer->viewCount < 2) return;
+    FakeChain* c[2] = {ChainOf(layer->views[0].subImage.swapchain), ChainOf(layer->views[1].subImage.swapchain)};
+    if (c[0]->count == g_steadyLast) return; /* the same picture again */
+    g_steadyLast = c[0]->count;
+    if (!g_steadyBuf)
+    {
+        D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC b = {};
+        b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        b.Width = (UINT64)256 * 2 * STEADY_EYE; b.Height = 1; b.DepthOrArraySize = 1; b.MipLevels = 1; b.SampleDesc.Count = 1;
+        b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bool ok = SUCCEEDED(g_dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, NULL, __uuidof(ID3D12Resource), (void**)&g_steadyBuf));
+        for (auto& a : g_steadyAlloc) ok = ok && SUCCEEDED(g_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&a));
+        ok = ok && SUCCEEDED(g_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_steadyAlloc[0], NULL, __uuidof(ID3D12GraphicsCommandList), (void**)&g_steadyList)) &&
+            SUCCEEDED(g_steadyList->Close()) && SUCCEEDED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g_steadyFence));
+        if (!ok) { LOG("lab: steady: no room"); g_steadyWanted = 0; return; }
+    }
+    ID3D12CommandAllocator* a = g_steadyAlloc[g_steadyDone];
+    a->Reset();
+    g_steadyList->Reset(a, NULL);
+    for (int e = 0; e < 2; e++)
+    {
+        ID3D12Resource* img = c[e]->img[c[e]->released];
+        const XrRect2Di& r = layer->views[e].subImage.imageRect;
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {img, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        g_steadyList->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+        dst.pResource = g_steadyBuf; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Footprint = {(DXGI_FORMAT)c[e]->format, SPOT, SPOT, 1, 256};
+        src.pResource = img; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        for (int i = 0; i < SPOTS * SPOTS; i++)
+        {
+            UINT x = (UINT)(r.offset.x + (r.extent.width * (2 * (i % SPOTS) + 1)) / (2 * SPOTS)) - SPOT / 2, y = (UINT)(r.offset.y + (r.extent.height * (2 * (i / SPOTS) + 1)) / (2 * SPOTS)) - SPOT / 2;
+            D3D12_BOX box = {x, y, 0, x + SPOT, y + SPOT, 1};
+            dst.PlacedFootprint.Offset = ((UINT64)(g_steadyDone * 2 + e) * SPOTS * SPOTS + (UINT64)i) * SPOT_BYTES;
+            g_steadyList->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        }
+        b.Transition = {img, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+        g_steadyList->ResourceBarrier(1, &b);
+    }
+    g_steadyList->Close();
+    ID3D12CommandList* lists[] = {g_steadyList};
+    g_q->ExecuteCommandLists(1, lists);
+    static UINT64 value;
+    g_q->Signal(g_steadyFence, ++value);
+    if (++g_steadyDone < g_steadyWanted) return;
+    for (int i = 0; i < 2000 && g_steadyFence->GetCompletedValue() < value; i++) Sleep(1);
+    uint8_t* m = NULL;
+    extern const wchar_t* LabDir();
+    wchar_t p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\steady.bin", LabDir());
+    FILE* out = _wfopen(p, L"wb");
+    if (out && SUCCEEDED(g_steadyBuf->Map(0, NULL, (void**)&m)))
+    {
+        int32_t n = g_steadyDone;
+        fwrite(&n, 4, 1, out);
+        for (size_t row = 0; row < (size_t)n * 2 * SPOTS * SPOTS * SPOT; row++) fwrite(m + row * 256, 4, SPOT, out);
+        D3D12_RANGE none = {0, 0};
+        g_steadyBuf->Unmap(0, &none);
+    }
+    if (out) fclose(out);
+    LOG("lab: steady: %d pictures written", g_steadyDone);
+    g_steadyWanted = 0;
+}
+
 static void TakeView(const XrFrameEndInfo* info)
 {
     for (int i = 0; i < 256; i++) { float v = (float)i / 255; g_linear[i] = v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
@@ -612,7 +708,7 @@ static void TakeView(const XrFrameEndInfo* info)
     };
     InputState in = Input();
     const int W = 1200, H = 1200;
-    const float reach = tanf(47 * kDeg);
+    const float reach = tanf(g_viewReach * kDeg);
     uint8_t* img = (uint8_t*)malloc((size_t)W * H * 3);
     for (int eye = 0; eye < 2 && img; eye++)
     {
@@ -626,7 +722,11 @@ static void TakeView(const XrFrameEndInfo* info)
                 const XrCompositionLayerProjectionView& v = ((const XrCompositionLayerProjection*)info->layers[i])->views[eye];
                 const Shot* s = shotOf(v.subImage.swapchain);
                 Q back = QConj(ToQ(v.pose.orientation));
-                float l = tanf(v.fov.angleLeft), r = tanf(v.fov.angleRight), u = tanf(v.fov.angleUp), d = tanf(v.fov.angleDown);
+                const XrFovf& f = g_asMeta ? in.eyeFov[eye] : v.fov;
+                const XrRect2Di& cut = v.subImage.imageRect;
+                float l = tanf(f.angleLeft), r = tanf(f.angleRight), u = tanf(f.angleUp), d = tanf(f.angleDown);
+                LOG("lab: view: layer %u, the %s eye: %.1f .. %.1f deg across, %.1f .. %.1f, image %d,%d %dx%d of %ux%u", i, eye ? "right" : "left", (double)(v.fov.angleLeft / kDeg), (double)(v.fov.angleRight / kDeg),
+                    (double)(v.fov.angleDown / kDeg), (double)(v.fov.angleUp / kDeg), cut.offset.x, cut.offset.y, cut.extent.width, cut.extent.height, s ? s->w : 0, s ? s->h : 0);
                 for (int y = 0; s && y < H; y++)
                     for (int x = 0; x < W; x++)
                     {
@@ -634,7 +734,7 @@ static void TakeView(const XrFrameEndInfo* info)
                         if (ray.z >= -0.01f) continue;
                         float tx = ray.x / -ray.z, ty = ray.y / -ray.z, c[4];
                         if (tx < l || tx > r || ty < d || ty > u) continue;
-                        Sample4(*s, (tx - l) / (r - l) * (float)s->w, (u - ty) / (u - d) * (float)s->h, c);
+                        Sample4(*s, (float)cut.offset.x + (tx - l) / (r - l) * (float)cut.extent.width, (float)cut.offset.y + (u - ty) / (u - d) * (float)cut.extent.height, c);
                         for (int k = 0; k < 3; k++) sum[((size_t)y * W + x) * 3 + k] = c[k];
                     }
             }
@@ -721,6 +821,7 @@ static XrResult XRAPI_CALL fEndFrame(XrSession, const XrFrameEndInfo* info)
         }
     if (g_viewWanted) { TakeView(info); InterlockedExchange(&g_viewWanted, 0); }
     CheckSubmitted(projection);
+    Steady(projection);
     static ULONGLONG nextLog;
     ULONGLONG now = GetTickCount64();
     if (now >= nextLog)
@@ -745,7 +846,7 @@ XrResult XRAPI_CALL XrFakeGetInstanceProcAddr(XrInstance, const char* name, PFN_
         F(DestroySession), F(BeginSession), F(EndSession), F(PollEvent), F(CreateReferenceSpace), F(CreateActionSpace),
         F(DestroySpace), F(LocateSpace), F(LocateViews), F(EnumerateSwapchainFormats), F(CreateSwapchain), F(DestroySwapchain),
         F(EnumerateSwapchainImages), F(AcquireSwapchainImage), F(WaitSwapchainImage), F(ReleaseSwapchainImage), F(WaitFrame),
-        F(BeginFrame), F(EndFrame), F(EnumerateViewConfigurationViews),
+        F(BeginFrame), F(EndFrame), F(EnumerateViewConfigurationViews), F(GetInstanceProperties),
     };
 #undef F
     for (const E& e : table)

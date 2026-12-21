@@ -5,6 +5,7 @@
  * aim onto the gun's (so a shotgun keeps its spread) and leaves from its barrel as drawn (game.cpp says where, from the gun's
  * own points: WeaponsGunPoints). (Throws: game.cpp turns the game's aim to the hand's direction before the game's own throw.) */
 #include "common.h"
+#include "weaponnames.h"
 
 uint32_t g_heldEntity, g_selection;
 
@@ -88,6 +89,7 @@ float WeaponsClimb()
     return c;
 }
 
+static volatile LONG g_swaySum, g_swayN; /* the game gun's lag behind its aim, taken off the shots (hundredths of a degree) */
 static void RealizeDetour(void* manager, uint32_t index, uint32_t type, const uint8_t* transform, uint32_t owner, float s6,
     uint32_t s7, uint8_t s8, float s9, float s10, float s11, uint8_t s12)
 {
@@ -114,7 +116,20 @@ static void RealizeDetour(void* manager, uint32_t index, uint32_t type, const ui
         V3 centre = range > 0 ? Norm(aim.camPos + aim.gameDir * range - m, aim.gameDir) : aim.gameDir;
         float climb = Clampf(asinf(Clampf(d.z, -1, 1)) - asinf(Clampf(centre.z, -1, 1)), -0.2f, 0.2f);
         g_climb = (LONG)((float)g_climb * 0.7f + climb * 1e6f * 0.3f);
-        Q q = QFromTo(centre, aim.dir);
+        /* The game's gun lags its aim while the aim turns (a weapon's sway, its "ergonomics": 4.5 degrees in a user's log,
+         * the gun turned at 76 degrees a second) - and up to 0.33 that lag went onto the controller's ray too: shots "slightly
+         * off to the left, not constant". The pellets' mean way off the aim (eased over a shot's pellets and a burst's shots)
+         * is the lag; only what each pellet has beyond it - the spread - stays. */
+        static V3 sway;
+        static ULONGLONG swayAt;
+        ULONGLONG nowMs = GetTickCount64();
+        V3 dev = d - centre * Dot(d, centre);
+        sway = nowMs - swayAt > 400 ? dev : Lerp(sway, dev, 0.25f);
+        swayAt = nowMs;
+        InterlockedExchangeAdd(&g_swaySum, (LONG)(Len(sway) / kDeg * 100));
+        InterlockedIncrement(&g_swayN);
+        V3 weapon = Norm(centre + sway, centre);
+        Q q = QFromTo(weapon, aim.dir);
         for (int row = 0; row < 3; row++)
         {
             V3 r = QRot(q, {t[row * 4], t[row * 4 + 1], t[row * 4 + 2]});
@@ -136,9 +151,66 @@ void WeaponsStats()
     LONG off = InterlockedExchange(&g_offBore, 0), n = InterlockedExchange(&g_offBoreN, 0);
     if (r || p) LOG("shots: %ld pellets from the gun, %ld left to the game; the target %.1f m along the game's camera ray; the game's own muzzle %.1f cm off the barrel's line",
         r, p, (double)WeaponsTargetRange(), n ? (double)off / n / 10 : 0.0);
+    LONG sw = InterlockedExchange(&g_swaySum, 0), swn = InterlockedExchange(&g_swayN, 0);
+    if (swn) LOG("shots: the game's gun lagged its aim by %.1f deg on average (taken off the shots)", (double)sw / swn / 100);
     if (g_climbMost > 0) LOG("shots: the drawn gun climbed up to %.1f deg with the recoil", (double)(g_climbMost / kDeg));
     g_climbMost = 0;
 }
+
+/* ---- what is in the hand ---- */
+
+/* a number of the held weapon's record, in the game's own tables */
+static float LiveNumber(const HfField& field)
+{
+    HfLiveValue v = {};
+    if (g_hf->size < offsetof(HfApi, get_live) + sizeof g_hf->get_live || !g_hf->get_live || !g_hf->get_live(g_mod, (HfRef)g_heldResource, &field, &v)) return 0;
+    return (float)v.now.number;
+}
+
+const char* WeaponsName(uint64_t resource)
+{
+    for (const auto& w : kWeapons) if (w.resource == resource) return w.name;
+    return "";
+}
+/* "CQC-19=20, P-4=-5" (hd2vr.ini weapon_tilt): the number after the weapon's designation, the first word of its name */
+static float TiltOf(const char* name)
+{
+    size_t n = strcspn(name, " ");
+    for (const char* p = g_cfg.weaponTilt; n && *p;)
+    {
+        while (*p == ' ' || *p == ',' || *p == ';') p++;
+        const char* eq = strchr(p, '=');
+        if (!eq) break;
+        size_t k = (size_t)(eq - p);
+        while (k && p[k - 1] == ' ') k--;
+        if (k == n && !_strnicmp(p, name, n)) return Clampf((float)atof(eq + 1), -90, 90);
+        p = eq + 1 + strcspn(eq + 1, ",;");
+    }
+    /* (0.43) the Breaching Hammer stood straight up from the hand: "it holds it too high" */
+    if (n == 6 && !_strnicmp(name, "CQC-20", 6)) return 35;
+    return 0;
+}
+bool g_labMelee;
+const HeldWeapon& WeaponsHeld()
+{
+    static HeldWeapon held;
+    static uint64_t known;
+    static const HeldWeapon none;
+    if (g_selection < 1 || g_selection > 3 || !g_heldResource) return none;
+    static bool labWas;
+    if (known == g_heldResource && labWas == g_labMelee) return held;
+    known = g_heldResource;
+    labWas = g_labMelee;
+    held = HeldWeapon();
+    for (const auto& w : kWeapons)
+        if (w.resource == g_heldResource) { held.name = w.name; held.melee = (w.flags & W_MELEE) != 0; held.noSight = (w.flags & W_NO_SIGHT) != 0; }
+    if (!held.name[0]) held.melee = LiveNumber(HF_FIELD(MeleeWeapon, stamina_cost)) > 0; /* (a mod's, or a newer build's) */
+    held.melee |= g_labMelee;
+    held.tilt = TiltOf(held.name);
+    held.ergonomics = LiveNumber(HF_FIELD(WeaponData, ergonomics));
+    return held;
+}
+void WeaponsEach(void (*each)(uint64_t resource, const char* name, void* user), void* user) { for (const auto& w : kWeapons) each(w.resource, w.name, user); }
 
 /* ---- the held gun's own points ----
  *
@@ -209,6 +281,7 @@ bool WeaponsVehicleAt(V3 p, float within, Ride* out)
 {
     static uint32_t units[16];
     static bool mechs[16];
+    static uint64_t kinds[16];
     static int n;
     static double next;
     double now = NowSeconds();
@@ -229,6 +302,7 @@ bool WeaponsVehicleAt(V3 p, float within, Ride* out)
                 uint64_t what = 0;
                 uintptr_t d = descriptorOf ? (uintptr_t)descriptorOf(e) : 0;
                 if (d) g_hf->read(d, &what, 8);
+                kinds[n] = what;
                 mechs[n] = what == 0x79E4B3D2DA5E45E3ull || what == 0xC2D449ECF7FACAB1ull || what == 0x7B2326F6FD9C8069ull || what == 0x35DBF54F016F3624ull; /* EXO-45, 49, 51, 55 */
                 units[n++] = u;
             }
@@ -245,10 +319,37 @@ bool WeaponsVehicleAt(V3 p, float within, Ride* out)
         best = d;
         out->unit = units[i];
         out->mech = mechs[i];
+        out->kind = kinds[i];
         out->at = {w[12], w[13], w[14]};
         out->rot = MNormRows({{{w[0], w[1], w[2]}, {w[4], w[5], w[6]}, {w[8], w[9], w[10]}}});
     }
     return best < within;
+}
+
+/* (0.44) The held gun's magazine joint: attach_mag (67 of the 128 guns in the game's files; others have none of that name) */
+bool WeaponsMagNode(uint32_t* unit, int* node, int* parent)
+{
+    if (g_selection < 1 || g_selection > 3 || !g_heldEntity || !g_eng.hasNode || !g_eng.node || !g_eng.parent || !g_eng.nodeCount) return false;
+    uint32_t u = HeldUnit();
+    if (!u) return false;
+    static uint32_t known;
+    static int n = -1, p = -1;
+    if (u != known)
+    {
+        known = u;
+        uint32_t id = IdString32("attach_mag");
+        n = (g_eng.hasNode(u, id) & 0xFF) ? (int)g_eng.node(u, id) : -1;
+        uint32_t q = n >= 0 ? g_eng.parent(u, n) : 0xFFFFFFFFu;
+        int count = (int)g_eng.nodeCount(u);
+        p = q == 0xFFFFFFFFu || (int)q >= count || (int)q == n ? -1 : (int)q;
+        if (n >= count) n = -1;
+        if (n >= 0 && p >= 0) LOG("weapons: the held gun's magazine: attach_mag, node %d under %d (of %d)", n, p, count);
+        else LOG("weapons: the held gun has no magazine joint by that name: reloaded by hand at the place under its grip, nothing drawn in the hand");
+    }
+    *unit = u;
+    *node = n;
+    *parent = p;
+    return n >= 0 && p >= 0;
 }
 
 bool WeaponsGunPoints(GunPoints* out)
@@ -308,11 +409,12 @@ bool WeaponsGunPoints(GunPoints* out)
     for (int i = 0; i < muzzleN; i++) if (at(muzzles[i], &p, NULL)) { sum = sum + p; n++; }
     out->haveMuzzle = n > 0;
     if (n) out->muzzle = sum * (1.0f / (float)n);
-    out->haveSight = at(sight, &out->sight, NULL);
-    if (!out->haveSight && at(optic, &p, NULL)) { out->sight = p + out->rot.r[2] * 0.03f; out->haveSight = true; }
+    bool real = !WeaponsHeld().noSight; /* (else shots go along the barrel: up to 0.37.1 they went up to 14 cm left and 25 high of it) */
+    out->haveSight = real && at(sight, &out->sight, NULL);
+    if (real && !out->haveSight && at(optic, &p, NULL)) { out->sight = p + out->rot.r[2] * 0.03f; out->haveSight = true; }
     M3 rot;
     auto inGun = [&](V3 w) { V3 d = w - out->root; return V3{Dot(d, out->rot.r[0]), Dot(d, out->rot.r[1]), Dot(d, out->rot.r[2])}; };
-    if (at(left, &p, &rot)) { out->left = inGun(p); out->leftRot = MMul(rot, MT(out->rot)); out->haveLeft = Len(out->left) < 1.1f; }
+    if (at(left, &p, &rot)) { out->left = inGun(p); out->leftRot = MMul(rot, MT(out->rot)); out->haveLeft = Len(out->left) < 1.0f; } /* (the Stun Lance's is its tail, 1.1 m down) */
     if (at(mag, &p, NULL)) { out->mag = inGun(p); out->haveMag = Len(out->mag) < 0.8f; }
     return out->haveMuzzle;
 }
@@ -347,13 +449,6 @@ static int RowOf(uintptr_t base, const Table& t, uint32_t want, uint32_t* cached
     *row = live + t.rowSize * (uintptr_t)*cachedAt;
     return 1;
 }
-static float LiveNumber(const HfField& field)
-{
-    HfLiveValue v = {};
-    if (g_hf->size < offsetof(HfApi, get_live) + sizeof g_hf->get_live || !g_hf->get_live || !g_hf->get_live(g_mod, (HfRef)g_heldResource, &field, &v)) return 0;
-    return (float)v.now.number;
-}
-
 bool WeaponsHeldAmmo(Ammo* out)
 {
     memset(out, 0, sizeof *out);
@@ -490,7 +585,7 @@ static EndEffectFn g_endEffect;
 static uint32_t __fastcall MakeEffect(void* world, uint64_t effect, const float* pose, uint64_t a, uint64_t b)
 {
     uint32_t id = g_makeEffect(world, effect, pose, a, b);
-    if (g_cfg.laser != LASER_GAME && (effect == 0x5EA970D043FB1308ull || effect == 0xB0F3EB0673CDC44Dull)) g_endEffect(world, id);
+    if ((g_cfg.laser != LASER_GAME || g_cfg.aimWithView) && (effect == 0x5EA970D043FB1308ull || effect == 0xB0F3EB0673CDC44Dull)) g_endEffect(world, id);
     return id;
 }
 /* (one that is there already goes as the Helldiver next aims) */

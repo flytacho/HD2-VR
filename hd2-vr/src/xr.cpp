@@ -31,6 +31,8 @@ XR_FN(xrStringToPath) XR_FN(xrCreateActionSet) XR_FN(xrDestroyActionSet) XR_FN(x
 XR_FN(xrSuggestInteractionProfileBindings) XR_FN(xrAttachSessionActionSets) XR_FN(xrSyncActions)
 XR_FN(xrGetActionStateFloat) XR_FN(xrGetActionStateBoolean) XR_FN(xrGetActionStateVector2f) XR_FN(xrGetActionStatePose)
 XR_FN(xrCreateActionSpace) XR_FN(xrApplyHapticFeedback) XR_FN(xrLocateViews) XR_FN(xrEnumerateViewConfigurationViews)
+XR_FN(xrGetCurrentInteractionProfile) XR_FN(xrPathToString) XR_FN(xrGetInstanceProperties)
+static bool g_frameExt; /* the runtime has XR_VALVE_frame_controller_interaction (the Steam Frame's controllers) */
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* State */
@@ -38,7 +40,7 @@ XR_FN(xrCreateActionSpace) XR_FN(xrApplyHapticFeedback) XR_FN(xrLocateViews) XR_
 static XrInstance g_instance = XR_NULL_HANDLE;
 static XrSystemId g_system = XR_NULL_SYSTEM_ID;
 static XrSession g_session = XR_NULL_HANDLE;
-static XrSpace g_local = XR_NULL_HANDLE, g_view = XR_NULL_HANDLE;
+static XrSpace g_local = XR_NULL_HANDLE, g_view = XR_NULL_HANDLE, g_floor = XR_NULL_HANDLE; /* g_floor: the room's own space, its origin on the floor */
 static XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
 static bool g_running;
 static volatile LONG g_failed;
@@ -62,24 +64,54 @@ struct Chain
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     ID3D12Resource* images[8] = {};
     bool released = false;      /* an image was released at least once: the layer may show it */
+    bool atlas = false;         /* a place in the atlas (below), at ax, ay: its handle is the atlas's, not its own */
+    int32_t ax = 0, ay = 0;
+    bool pending = false;       /* ... its new picture is in the atlas's master, not yet in an image of it */
 };
-static Chain g_eyeChain[2], g_panel, g_laser, g_vignette, g_ovl[OVL_COUNT], g_hudChain, g_screen;
+static XrRect2Di RectOf(const Chain& c) { return {{c.ax, c.ay}, {(int32_t)c.width, (int32_t)c.height}}; }
+static Chain g_eyeChain[2], g_panel, g_laser, g_vignette, g_blind, g_ovl[OVL_COUNT], g_hudChain, g_screen, g_midChain[2];
+/* The atlas: one swapchain for all the small pictures - the keypad, the codes, the pointer, the fingertip, the gun's counter, the
+ * notices, the laser, the vignette, the blind - each at its own place, the quads showing their part of it. SteamVR gives a session 16
+ * swapchains and no more: 0.39 had one more than 0.38 (the HUD's middle), and the stratagem codes, the pointer and the fingertip
+ * found none left (a user's log: XR_ERROR_LIMIT_REACHED, the codes gone). A picture goes into the master first (a texture of the
+ * atlas's size), the master whole into the next image of the swapchain. */
+static Chain g_atlas;
+static ID3D12Resource* g_atlasMaster;
+static bool g_atlasDirty;
+enum { ATLAS_W = 2048 };
+static int32_t g_atlasH;
 static bool g_screenNew; /* the menus' flat screen has its own picture of this frame (ScreenPicture) */
+static bool g_screenSheet; /* ... and it is the game's HUD layer alone, see-through (the war table's sheet: hud.cpp HUD_WHOLE) */
 static volatile LONG g_vignetteOn;
-static bool g_vignetteUploaded, g_laserUploaded;
+static bool g_vignetteUploaded, g_laserUploaded, g_blindUploaded;
+static volatile LONG g_blindLevel; /* 0 clear .. 4 black: the eye where no eye should be (game.cpp) */
 static DXGI_FORMAT g_bbFormat;
-/* Each eye's last image: the pose it was made from and the vertical field of view. Mono: both eyes show eye 0's. */
+/* Each eye's last image: the pose it was made from and how far it reaches. Mono: both eyes show eye 0's. */
 static XrPosef g_eyePose[2];
-static float g_eyeFov[2];
+static Span g_eyeSpan[2];
 static bool g_eyeReady[2];
 static bool g_shownStereo;        /* the last frame shown went to the eyes as two pictures */
 /* a menu's frame: the world around its flat screen - the second picture, for both eyes - and where that was drawn from */
 static bool g_around;
 static XrPosef g_aroundPose;
-static float g_aroundFov;
+static Span g_aroundSpan;
 /* the HUD's bands as last shown (hud.cpp): the size of the picture they are from, and its half angles */
 static int g_hudW, g_hudH;
-static float g_hudTanH, g_hudTanV;
+/* what lies between the bands (hud.cpp HUD_OVER): where the camera it was drawn for stood, and that camera's reach; by turns one for
+ * each eye (from its own place), else the first for both */
+static bool g_midOn[2];
+static XrPosef g_midPose[2];
+static Span g_midSpan[2];
+static int g_midEyes = 1;   /* 1: the first for both eyes; 2: each eye its own */
+static bool g_midOld;       /* lab "midold 1": from where the picture was drawn, as 0.39 did */
+void XrMidOld(bool old) { g_midOld = old; LOG("lab: the HUD's middle from %s", old ? "the picture's place (0.39)" : "its camera's"); }
+/* each eye's own view as the runtime gives it (xrLocateViews), as tangents; what the runtime is called; its projection layers show
+ * the picture across that view whatever field of view they are given (Meta's, over Link: below, CropView) */
+static Span g_viewSpan[2];
+static volatile LONG g_viewsKnown;
+static char g_runtimeName[XR_MAX_RUNTIME_NAME_SIZE];
+static bool g_cropViews;
+static char g_genLayer[64]; /* the frame generator among the API layers */
 static uint32_t g_maxLayers = 16;
 /* half the distance between the headset's eyes (xrLocateViews), metres */
 static volatile LONG g_eyeHalfMicrons = 32000;
@@ -106,7 +138,7 @@ static Cmd g_cmdRender, g_cmdFrame;
 static ID3D12Resource* g_upload;
 static uint8_t* g_uploadMem;
 /* The upload buffer's regions: each waits only for its own last copy. */
-enum { UP_PANEL, UP_LASER, UP_VIGNETTE, UP_OVL0, UP_COUNT = UP_OVL0 + OVL_COUNT };
+enum { UP_PANEL, UP_LASER, UP_VIGNETTE, UP_BLIND, UP_OVL0, UP_COUNT = UP_OVL0 + OVL_COUNT };
 static UINT64 g_upFence[UP_COUNT];
 static Cmd* g_upCmd[UP_COUNT];
 static size_t g_queueOffset;
@@ -133,7 +165,8 @@ static constexpr size_t OvlOffset(int which)
     for (int i = 0; i < which; i++) at += Room(kOverlayPx[i][0], kOverlayPx[i][1]);
     return at;
 }
-static const size_t kLaserOffset = OvlOffset(OVL_COUNT), kVignetteOffset = kLaserOffset + Room(8, 64), kUploadSize = kVignetteOffset + Room(128, 128);
+static const size_t kLaserOffset = OvlOffset(OVL_COUNT), kVignetteOffset = kLaserOffset + Room(8, 64), kBlindOffset = kVignetteOffset + Room(128, 128),
+    kUploadSize = kBlindOffset + Room(16, 4);
 
 /* Where the overlays, the arm pad and the HUD's parts are, as the game thread set them in one step: they show with that step's
  * picture, so what lies on the arm or the gun stays on it. (Up to 0.26 they showed at once, the picture a frame or two later:
@@ -161,6 +194,17 @@ struct PoseEntry
     float fov;
     float zNear, zFar;      /* the game camera's planes (0: unknown): its depth read in metres */
     uint32_t flags;
+    int8_t eye;             /* drawn for one eye alone (by turns): 0 left, 1 right; -1 not */
+    bool spans;             /* the pictures' own reach (else symmetric, by fov) */
+    Span span[2];
+    V3 right, up, ahead, at; /* the head in the game's world */
+    NearBodies bodies;
+    bool hudCam;            /* the camera the HUD's markers were placed for (PushInfo) */
+    XrPosef hudPose;
+    float hudFov;
+    int8_t hudEye;
+    bool hudLop;
+    Span hudSpan;
     uint32_t serial;        /* the push's number */
     XrTime base;            /* the sample's "now" (PredictBase): what the prediction is measured from */
     LONG64 wake;            /* when its game frame started (QPC; the pacing measures the frame's time to its present) */
@@ -203,7 +247,14 @@ static const char* XrStr(XrResult r)
 /* why VR is not on, for the monitor (notice.cpp) */
 static volatile LONG g_off = XR_OFF_STARTING;
 static char g_offWhat[96];
-int XrOff(const char** what) { if (what) *what = g_offWhat; return (int)g_off; }
+static volatile LONG g_noFrames;     /* the game runs, but none of its frames reaches the mod: XR_OFF_NOFRAMES */
+static char g_noFramesWho[160];
+int XrOff(const char** what)
+{
+    if (g_noFrames && g_off == XR_OFF_STARTING) { if (what) *what = g_noFramesWho; return XR_OFF_NOFRAMES; }
+    if (what) *what = g_offWhat;
+    return (int)g_off;
+}
 static bool Off(int why, const char* what = "")
 {
     snprintf(g_offWhat, sizeof g_offWhat, "%s", what);
@@ -315,6 +366,18 @@ static bool CreateActions()
     if (!ok) return Off(XR_OFF_FAILED, "the controllers' actions");
 
     struct B { XrAction action; const char* path; };
+    /* one controller's bindings: the runtime takes the profile of the controllers there are (SteamVR maps Touch's onto others,
+     * but a Steam Frame user's buttons did nothing in 0.33: only its poses moved - so the Frame's and the Index's own too) */
+    auto suggest = [](const char* name, const B* list, size_t n) -> XrResult {
+        XrActionSuggestedBinding out[32];
+        if (n > 32) n = 32;
+        for (size_t i = 0; i < n; i++) out[i] = {list[i].action, Path(list[i].path)};
+        XrInteractionProfileSuggestedBinding profile = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        profile.interactionProfile = Path(name);
+        profile.suggestedBindings = out;
+        profile.countSuggestedBindings = (uint32_t)n;
+        return p_xrSuggestInteractionProfileBindings(g_instance, &profile);
+    };
     const B binds[] = {
         {a_grip, "/user/hand/left/input/grip/pose"}, {a_grip, "/user/hand/right/input/grip/pose"},
         {a_aim, "/user/hand/left/input/aim/pose"}, {a_aim, "/user/hand/right/input/aim/pose"},
@@ -327,16 +390,64 @@ static bool CreateActions()
         {a_menu, "/user/hand/left/input/menu/click"},
         {a_haptic, "/user/hand/left/output/haptic"}, {a_haptic, "/user/hand/right/output/haptic"},
     };
-    XrActionSuggestedBinding suggested[sizeof binds / sizeof binds[0]];
-    for (size_t i = 0; i < sizeof binds / sizeof binds[0]; i++) suggested[i] = {binds[i].action, Path(binds[i].path)};
-    XrInteractionProfileSuggestedBinding profile = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-    profile.interactionProfile = Path("/interaction_profiles/oculus/touch_controller");
-    profile.suggestedBindings = suggested;
-    profile.countSuggestedBindings = (uint32_t)(sizeof binds / sizeof binds[0]);
-    r = p_xrSuggestInteractionProfileBindings(g_instance, &profile);
+    r = suggest("/interaction_profiles/oculus/touch_controller", binds, sizeof binds / sizeof binds[0]);
     if (XR_FAILED(r)) return Fail("binding the Touch controllers", r);
-    LOG("actions: Touch controller bindings suggested");
+    /* Valve Index: A lower, B upper on both hands; the menu is the left trackpad pressed hard */
+    const B index[] = {
+        {a_grip, "/user/hand/left/input/grip/pose"}, {a_grip, "/user/hand/right/input/grip/pose"},
+        {a_aim, "/user/hand/left/input/aim/pose"}, {a_aim, "/user/hand/right/input/aim/pose"},
+        {a_trigger, "/user/hand/left/input/trigger/value"}, {a_trigger, "/user/hand/right/input/trigger/value"},
+        {a_squeeze, "/user/hand/left/input/squeeze/value"}, {a_squeeze, "/user/hand/right/input/squeeze/value"},
+        {a_stick, "/user/hand/left/input/thumbstick"}, {a_stick, "/user/hand/right/input/thumbstick"},
+        {a_stickClick, "/user/hand/left/input/thumbstick/click"}, {a_stickClick, "/user/hand/right/input/thumbstick/click"},
+        {a_button1, "/user/hand/left/input/a/click"}, {a_button1, "/user/hand/right/input/a/click"},
+        {a_button2, "/user/hand/left/input/b/click"}, {a_button2, "/user/hand/right/input/b/click"},
+        {a_menu, "/user/hand/left/input/trackpad/force"},
+        {a_haptic, "/user/hand/left/output/haptic"}, {a_haptic, "/user/hand/right/output/haptic"},
+    };
+    XrResult ri = suggest("/interaction_profiles/valve/index_controller", index, sizeof index / sizeof index[0]);
+    /* Steam Frame: the left hand has a D-pad and View where Touch has X, Y and the menu; the right A, B, X, Y. As SteamVR maps
+     * Touch onto it: the lower button is X / A, every upper one Y / B. */
+    XrResult rf = XR_ERROR_EXTENSION_NOT_PRESENT;
+    if (g_frameExt)
+    {
+        const B frame[] = {
+            {a_grip, "/user/hand/left/input/grip/pose"}, {a_grip, "/user/hand/right/input/grip/pose"},
+            {a_aim, "/user/hand/left/input/aim/pose"}, {a_aim, "/user/hand/right/input/aim/pose"},
+            {a_trigger, "/user/hand/left/input/trigger/value"}, {a_trigger, "/user/hand/right/input/trigger/value"},
+            {a_squeeze, "/user/hand/left/input/squeeze/value"}, {a_squeeze, "/user/hand/right/input/squeeze/value"},
+            {a_stick, "/user/hand/left/input/thumbstick"}, {a_stick, "/user/hand/right/input/thumbstick"},
+            {a_stickClick, "/user/hand/left/input/thumbstick/click"}, {a_stickClick, "/user/hand/right/input/thumbstick/click"},
+            {a_button1, "/user/hand/left/input/dpad_down/click"}, {a_button1, "/user/hand/right/input/a/click"},
+            {a_button2, "/user/hand/left/input/dpad_up/click"}, {a_button2, "/user/hand/left/input/dpad_left/click"},
+            {a_button2, "/user/hand/left/input/dpad_right/click"}, {a_button2, "/user/hand/right/input/b/click"},
+            {a_button2, "/user/hand/right/input/y/click"}, {a_button2, "/user/hand/right/input/x/click"},
+            {a_menu, "/user/hand/left/input/view/click"},
+            {a_haptic, "/user/hand/left/output/haptic"}, {a_haptic, "/user/hand/right/output/haptic"},
+        };
+        rf = suggest("/interaction_profiles/valve/frame_controller_valve", frame, sizeof frame / sizeof frame[0]);
+    }
+    LOG("actions: bindings suggested for Touch controllers, Valve Index (%s) and the Steam Frame (%s)", XR_SUCCEEDED(ri) ? "yes" : XrStr(ri),
+        g_frameExt ? (XR_SUCCEEDED(rf) ? "yes" : XrStr(rf)) : "the runtime has no Frame profile");
     return true;
+}
+
+/* which controllers the runtime gave us: in the log, when they change (a Frame user's buttons did nothing: which profile then) */
+static void LogInteractionProfile()
+{
+    if (!p_xrGetCurrentInteractionProfile || !p_xrPathToString || !g_session) return;
+    for (int h = 0; h < 2; h++)
+    {
+        XrInteractionProfileState st = {XR_TYPE_INTERACTION_PROFILE_STATE};
+        char name[XR_MAX_PATH_LENGTH] = "";
+        uint32_t len = 0;
+        if (XR_SUCCEEDED(p_xrGetCurrentInteractionProfile(g_session, g_handPath[h], &st)))
+        {
+            if (st.interactionProfile == XR_NULL_PATH) strcpy(name, "none yet");
+            else p_xrPathToString(g_instance, st.interactionProfile, sizeof name, &len, name);
+        }
+        LOG("controllers: the %s hand as %s", h ? "right" : "left", name);
+    }
 }
 
 static uint32_t g_recWidth, g_recHeight; /* the runtime's recommended eye size (0 unknown) */
@@ -378,6 +489,51 @@ static void StopFind()
     InterlockedExchange64(&g_found, 0);
 }
 
+/* The OpenXR layers of other programs between the mod and the runtime: modules of the process that can be one. (Two testers ran
+ * frame generators; the log said nothing of them.) */
+static void ListLayers()
+{
+    typedef BOOL(WINAPI * EnumFn)(HANDLE, HMODULE*, DWORD, LPDWORD);
+    EnumFn list = (EnumFn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcessModules");
+    static HMODULE mods[1024];
+    DWORD got = 0;
+    g_genLayer[0] = 0;
+    if (!list || !list(GetCurrentProcess(), mods, sizeof mods, &got)) return;
+    char all[400] = "";
+    size_t k = 0;
+    for (DWORD i = 0; i < got / sizeof *mods && i < 1024; i++)
+    {
+        if (!GetProcAddress(mods[i], "xrNegotiateLoaderApiLayerInterface")) continue;
+        char path[MAX_PATH] = "", lower[MAX_PATH];
+        GetModuleFileNameA(mods[i], path, MAX_PATH);
+        for (size_t c = 0; c < MAX_PATH; c++) { lower[c] = (char)tolower((unsigned char)path[c]); if (!path[c]) break; }
+        const char* name = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
+        if (k + strlen(name) + 4 < sizeof all) k += (size_t)snprintf(all + k, sizeof all - k, "%s%s", k ? ", " : "", name);
+        if (strstr(lower, "ofxr")) strcpy(g_genLayer, "OFXR Bridge");
+        else if (strstr(lower, "vectorxr")) strcpy(g_genLayer, "VectorXR");
+    }
+    LOG("OpenXR: layers of other programs: %s%s%s", k ? all : "none", g_genLayer[0] ? "; frame generation: " : "", g_genLayer);
+}
+const char* XrFrameGenName() { return g_genLayer; }
+bool XrFrameGenOn() { return g_cfg.frameGen == FRAMEGEN_ON || (g_cfg.frameGen == FRAMEGEN_AUTO && g_genLayer[0]); }
+
+/* Meta's PC runtime (Link, Air Link) lays a projection layer's picture over the eye's own view whatever field of view the layer says
+ * it has: the symmetric pictures of 0.22 to 0.38 stood some 15 degrees outwards in each eye, each its own way - double vision (testers
+ * on a cable, the user too; another project measured the same: Villagers654/Venture, pull request 79). Virtual Desktop's and SteamVR
+ * show a layer as it says. */
+void XrLabCrop(bool on) { g_cropViews = on; LOG("lab: each eye gets the part of its picture it sees: %d", on); }
+static void WhoAnswers()
+{
+    XrInstanceProperties p = {XR_TYPE_INSTANCE_PROPERTIES};
+    g_runtimeName[0] = 0;
+    if (p_xrGetInstanceProperties && XR_SUCCEEDED(p_xrGetInstanceProperties(g_instance, &p))) snprintf(g_runtimeName, sizeof g_runtimeName, "%s", p.runtimeName);
+    bool meta = !_strnicmp(g_runtimeName, "Oculus", 6) || !_strnicmp(g_runtimeName, "Meta", 4);
+    g_cropViews = g_cfg.cropViews == 1 || (g_cfg.cropViews == 2 && meta);
+    LOG("OpenXR: the runtime is \"%s\" %u.%u.%u%s", g_runtimeName, (unsigned)XR_VERSION_MAJOR(p.runtimeVersion), (unsigned)XR_VERSION_MINOR(p.runtimeVersion),
+        (unsigned)XR_VERSION_PATCH(p.runtimeVersion), g_cropViews ? ": each eye gets the part of its picture it sees (this runtime shows no other right)" : "");
+    ListLayers();
+}
+
 static bool CreateInstance()
 {
     uint32_t count = 0;
@@ -391,13 +547,15 @@ static bool CreateInstance()
     for (uint32_t i = 0; i < count; i++) d3d12 |= strcmp(props[i].extensionName, XR_KHR_D3D12_ENABLE_EXTENSION_NAME) == 0;
     if (!d3d12) { LOG("VR off: the OpenXR runtime has no D3D12 support"); return Off(XR_OFF_FAILED, "the headset's software has no Direct3D 12"); }
 
-    const char* extensions[] = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME};
+    g_frameExt = false;
+    for (uint32_t i = 0; i < count; i++) g_frameExt |= strcmp(props[i].extensionName, "XR_VALVE_frame_controller_interaction") == 0;
+    const char* extensions[] = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME, "XR_VALVE_frame_controller_interaction"};
     XrInstanceCreateInfo info = {XR_TYPE_INSTANCE_CREATE_INFO};
     strcpy(info.applicationInfo.applicationName, "HD2 VR");
     info.applicationInfo.applicationVersion = 12;
     strcpy(info.applicationInfo.engineName, "HellForge");
     info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    info.enabledExtensionCount = 1;
+    info.enabledExtensionCount = g_frameExt ? 2 : 1;
     info.enabledExtensionNames = extensions;
     r = p_xrCreateInstance(&info, &g_instance);
     if (XR_FAILED(r)) return Fail("xrCreateInstance", r, XR_OFF_RUNTIME);
@@ -413,7 +571,9 @@ static bool CreateInstance()
     XR_LOAD(xrSuggestInteractionProfileBindings); XR_LOAD(xrAttachSessionActionSets); XR_LOAD(xrSyncActions);
     XR_LOAD(xrGetActionStateFloat); XR_LOAD(xrGetActionStateBoolean); XR_LOAD(xrGetActionStateVector2f);
     XR_LOAD(xrGetActionStatePose); XR_LOAD(xrCreateActionSpace); XR_LOAD(xrApplyHapticFeedback); XR_LOAD(xrLocateViews);
-    XR_LOAD(xrEnumerateViewConfigurationViews);
+    XR_LOAD(xrEnumerateViewConfigurationViews); XR_LOAD(xrGetCurrentInteractionProfile); XR_LOAD(xrPathToString);
+    XR_LOAD(xrGetInstanceProperties);
+    WhoAnswers();
     if (!CreateActions()) return false;
 
     XrSystemId id = XR_NULL_SYSTEM_ID;
@@ -460,7 +620,7 @@ static bool SystemFound()
 
 static void DestroyChain(Chain& c)
 {
-    if (c.handle) p_xrDestroySwapchain(c.handle);
+    if (c.handle && !c.atlas) p_xrDestroySwapchain(c.handle);
     c = Chain();
 }
 
@@ -515,10 +675,16 @@ static void DestroySession()
 {
     InterlockedExchange(&g_active, 0);
     AcquireSRWLockExclusive(&g_xrLock);
-    DestroyChain(g_eyeChain[0]); DestroyChain(g_eyeChain[1]); DestroyChain(g_panel); DestroyChain(g_laser); DestroyChain(g_vignette); DestroyChain(g_hudChain); DestroyChain(g_screen);
+    DestroyChain(g_midChain[0]);
+    DestroyChain(g_midChain[1]);
+    g_midOn[0] = g_midOn[1] = false;
+    DestroyChain(g_eyeChain[0]); DestroyChain(g_eyeChain[1]); DestroyChain(g_panel); DestroyChain(g_laser); DestroyChain(g_vignette); DestroyChain(g_blind); DestroyChain(g_hudChain); DestroyChain(g_screen);
     for (auto& o : g_ovl) DestroyChain(o);
+    DestroyChain(g_atlas);
+    if (g_atlasMaster) { g_atlasMaster->Release(); g_atlasMaster = NULL; }
+    g_atlasDirty = false;
     g_eyeReady[0] = g_eyeReady[1] = g_around = false;
-    g_laserUploaded = g_vignetteUploaded = false;
+    g_laserUploaded = g_vignetteUploaded = g_blindUploaded = false;
     for (int h = 0; h < 2; h++)
     {
         if (g_gripSpace[h]) p_xrDestroySpace(g_gripSpace[h]);
@@ -527,6 +693,8 @@ static void DestroySession()
     }
     if (g_local) p_xrDestroySpace(g_local);
     if (g_view) p_xrDestroySpace(g_view);
+    if (g_floor) p_xrDestroySpace(g_floor);
+    g_floor = XR_NULL_HANDLE;
     if (g_session) p_xrDestroySession(g_session);
     g_local = g_view = XR_NULL_HANDLE;
     g_session = XR_NULL_HANDLE;
@@ -627,6 +795,8 @@ static bool CreateSession(IDXGISwapChain3* chain)
     AcquireSRWLockExclusive(&g_xrLock);
     g_session = session;
     g_local = local;
+    space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    if (XR_FAILED(p_xrCreateReferenceSpace(session, &space, &g_floor))) { g_floor = XR_NULL_HANDLE; LOG("OpenXR: the headset's software knows no floor: HEIGHT cannot be automatic"); }
     g_view = view;
     for (int h = 0; h < 2; h++) { g_gripSpace[h] = grip[h]; g_aimSpace[h] = aim[h]; }
     ReleaseSRWLockExclusive(&g_xrLock);
@@ -660,7 +830,7 @@ static bool MakeChain(Chain& c, uint32_t width, uint32_t height, DXGI_FORMAT for
     info.arraySize = 1;
     info.mipCount = mips;
     XrResult r = p_xrCreateSwapchain(g_session, &info, &c.handle);
-    if (XR_FAILED(r)) { LOG("xrCreateSwapchain (%s) failed (%s)", what, XrStr(r)); c.handle = XR_NULL_HANDLE; return false; }
+    if (XR_FAILED(r)) { static int n; if (n++ < 20) LOG("xrCreateSwapchain (%s) failed (%s)", what, XrStr(r)); c.handle = XR_NULL_HANDLE; return false; }
     XrSwapchainImageD3D12KHR images[8];
     for (auto& i : images) i = {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};
     uint32_t count = 0;
@@ -674,6 +844,7 @@ static bool MakeChain(Chain& c, uint32_t width, uint32_t height, DXGI_FORMAT for
     return true;
 }
 
+static bool IsHdr(DXGI_FORMAT f) { return f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R16G16B16A16_FLOAT; }
 static bool EnsureEyeChain(int eye, uint32_t width, uint32_t height, DXGI_FORMAT bb)
 {
     /* only this eye's chain is remade when its size changes; a new back buffer format remakes both */
@@ -693,6 +864,15 @@ static bool EnsureEyeChain(int eye, uint32_t width, uint32_t height, DXGI_FORMAT
     DXGI_FORMAT wants[2] = {bb, bb};
     if (bb == DXGI_FORMAT_R8G8B8A8_UNORM) wants[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     if (bb == DXGI_FORMAT_B8G8R8A8_UNORM) wants[0] = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    /* an HDR picture (a monitor with HDR on): not one for a headset. The game's HDR is switched off (graphics.cpp); until it is, the
+     * picture is turned into a plain one on its way (a tester on 0.37: VR off, "no picture format both the game and the headset know") */
+    if (IsHdr(bb))
+    {
+        wants[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        wants[1] = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        static bool told;
+        if (!told) { told = true; LOG("xr: the game draws in HDR (DXGI %d): turned into a plain picture for the headset until its HDR is off", (int)bb); }
+    }
     DXGI_FORMAT format = PickFormat(wants, 2);
     if (format == DXGI_FORMAT_UNKNOWN)
     { LOG("VR off: no swapchain format the back buffer (DXGI %d) copies into", (int)bb); return Off(XR_OFF_FAILED, "no picture format both the game and the headset know"); }
@@ -700,32 +880,101 @@ static bool EnsureEyeChain(int eye, uint32_t width, uint32_t height, DXGI_FORMAT
     return MakeChain(c, width, height, format, eye == 0 ? "left eye / mono" : "right eye");
 }
 
+/* the atlas's places: the overlays (but the VR page, too big), then the laser, the vignette and the blind - in rows, the tallest first,
+ * 2 pixels apart (a quad's edge samples no neighbour) */
+enum { SLOT_LASER = OVL_COUNT, SLOT_VIGNETTE, SLOT_BLIND, SLOTS };
+static int32_t g_slotX[SLOTS], g_slotY[SLOTS];
+static bool InAtlas(int slot) { return slot != OVL_OPTIONS; }
+static void SlotSize(int s, int* w, int* h)
+{
+    if (s < OVL_COUNT) { *w = kOverlayPx[s][0]; *h = kOverlayPx[s][1]; }
+    else if (s == SLOT_LASER) { *w = kLaserW; *h = kLaserH; }
+    else if (s == SLOT_VIGNETTE) { *w = 128; *h = 128; }
+    else { *w = 16; *h = 4; }
+}
+static void PackAtlas()
+{
+    int order[SLOTS], n = 0;
+    for (int s = 0; s < SLOTS; s++) if (InAtlas(s)) order[n++] = s;
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0; j--)
+        {
+            int wa, ha, wb, hb;
+            SlotSize(order[j - 1], &wa, &ha);
+            SlotSize(order[j], &wb, &hb);
+            if (hb <= ha) break;
+            int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
+        }
+    int32_t x = 0, y = 0, row = 0;
+    for (int i = 0; i < n; i++)
+    {
+        int w, h;
+        SlotSize(order[i], &w, &h);
+        if (x + w > ATLAS_W) { y += row + 2; x = 0; row = 0; }
+        g_slotX[order[i]] = x; g_slotY[order[i]] = y;
+        x += w + 2;
+        if (h > row) row = h;
+    }
+    g_atlasH = (y + row + 3) & ~3;
+}
+static bool EnsureAtlas(const DXGI_FORMAT* wants)
+{
+    if (g_atlas.handle) return true;
+    static int tries;
+    if (tries >= 3) return false;
+    tries++;
+    PackAtlas();
+    DXGI_FORMAT f = PickFormat(wants, 2);
+    if (f == DXGI_FORMAT_UNKNOWN || !MakeChain(g_atlas, ATLAS_W, (uint32_t)g_atlasH, f, "atlas of the small pictures")) return false;
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = ATLAS_W; d.Height = (UINT)g_atlasH; d.DepthOrArraySize = 1; d.MipLevels = 1; d.Format = f; d.SampleDesc.Count = 1;
+    if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, __uuidof(ID3D12Resource), (void**)&g_atlasMaster)))
+    { LOG("xr: the atlas's master could not be made"); g_atlasMaster = NULL; DestroyChain(g_atlas); return false; }
+    tries = 0;
+    return true;
+}
+static void Member(Chain& c, int slot)
+{
+    if (c.handle) return;
+    int w, h;
+    SlotSize(slot, &w, &h);
+    c = Chain();
+    c.atlas = true;
+    c.handle = g_atlas.handle;
+    c.width = (uint32_t)w; c.height = (uint32_t)h;
+    c.ax = g_slotX[slot]; c.ay = g_slotY[slot];
+    c.format = g_atlas.format;
+}
+
 static void EnsureOverlayChains()
 {
     if (!g_uploadMem) return;
     const DXGI_FORMAT wants[2] = {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM};
+    bool atlas = EnsureAtlas(wants);
     if (!g_panel.handle && g_cfg.panel)
     {
         DXGI_FORMAT f = PickFormat(wants, 2);
         if (f != DXGI_FORMAT_UNKNOWN) MakeChain(g_panel, kPanelW, kPanelH, f, "arm pad");
     }
-    if (!g_laser.handle && (g_cfg.laser == LASER_RED || !g_cfg.vehicleSeat))
+    if (atlas)
     {
-        DXGI_FORMAT f = PickFormat(wants, 2);
-        if (f != DXGI_FORMAT_UNKNOWN) MakeChain(g_laser, kLaserW, kLaserH, f, "laser");
-    }
-    if (!g_vignette.handle && g_cfg.vignette)
-    {
-        DXGI_FORMAT f = PickFormat(wants, 2);
-        if (f != DXGI_FORMAT_UNKNOWN) MakeChain(g_vignette, 128, 128, f, "vignette");
+        if (!g_laser.handle && (g_cfg.laser == LASER_RED || !g_cfg.vehicleSeat)) Member(g_laser, SLOT_LASER);
+        if (!g_vignette.handle && g_cfg.vignette) Member(g_vignette, SLOT_VIGNETTE);
+        if (!g_blind.handle) Member(g_blind, SLOT_BLIND);
     }
     static const char* names[OVL_COUNT] = {"gun's counter", "stratagem keypad", "stratagem hologram", "stim", "fingertip", "pointer", "interaction card",
-        "menu screen's edge", "VR settings tab", "VR settings", "VR settings pointer", "notice"};
+        "menu screen's edge", "VR settings tab", "VR settings", "VR settings pointer", "notice", "gun switches"};
     for (int i = 0; i < OVL_COUNT; i++)
         if (!g_ovl[i].handle && g_ovlVisible[i])
         {
-            DXGI_FORMAT f = PickFormat(wants, 2);
-            if (f != DXGI_FORMAT_UNKNOWN) MakeChain(g_ovl[i], kOverlayPx[i][0], kOverlayPx[i][1], f, names[i]);
+            if (InAtlas(i)) { if (atlas) Member(g_ovl[i], i); }
+            else
+            {
+                DXGI_FORMAT f = PickFormat(wants, 2);
+                if (f != DXGI_FORMAT_UNKNOWN) MakeChain(g_ovl[i], kOverlayPx[i][0], kOverlayPx[i][1], f, names[i]);
+            }
             InterlockedExchange(&g_ovlDirty[i], 1);
         }
 }
@@ -808,6 +1057,28 @@ static bool UploadImage(Cmd& cmd, Chain& c, const uint32_t* pixels, size_t offse
         }
     }
 
+    if (c.atlas)
+    {
+        if (!g_atlasMaster || !BeginList(cmd)) return false;
+        D3D12_RESOURCE_BARRIER b[2];
+        Barrier(g_atlasMaster, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST, &b[0]);
+        Barrier(g_atlasMaster, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, &b[1]);
+        cmd.list->ResourceBarrier(1, &b[0]);
+        D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+        dst.pResource = g_atlasMaster;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = g_upload;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset = offset;
+        src.PlacedFootprint.Footprint = {c.format, c.width, c.height, 1, pitch};
+        cmd.list->CopyTextureRegion(&dst, (UINT)c.ax, (UINT)c.ay, 0, &src, NULL);
+        cmd.list->ResourceBarrier(1, &b[1]);
+        if (!SubmitList(cmd)) return false;
+        g_upFence[region] = cmd.value; g_upCmd[region] = &cmd;
+        c.pending = true;
+        g_atlasDirty = true;
+        return true;
+    }
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo acquire = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
@@ -839,6 +1110,25 @@ static bool UploadImage(Cmd& cmd, Chain& c, const uint32_t* pixels, size_t offse
     return ok;
 }
 
+static void FlushAtlas(Cmd& cmd)
+{
+    if (!g_atlasDirty || !g_atlas.handle || !g_atlasMaster) return;
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acquire = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = 100000000;
+    XrSwapchainImageReleaseInfo release = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (XR_FAILED(p_xrAcquireSwapchainImage(g_atlas.handle, &acquire, &index)) || XR_FAILED(p_xrWaitSwapchainImage(g_atlas.handle, &wait))) return;
+    bool ok = index < g_atlas.count && CopyInto(cmd, g_atlasMaster, D3D12_RESOURCE_STATE_COPY_SOURCE, g_atlas.images[index], D3D12_RESOURCE_STATE_RENDER_TARGET);
+    p_xrReleaseSwapchainImage(g_atlas.handle, &release);
+    if (!ok) return;
+    g_atlas.released = true;
+    g_atlasDirty = false;
+    Chain* members[] = {&g_laser, &g_vignette, &g_blind};
+    for (Chain* m : members) if (m->pending) { m->pending = false; m->released = true; }
+    for (auto& o : g_ovl) if (o.pending) { o.pending = false; o.released = true; }
+}
+
 static void UploadOverlays(Cmd& cmd)
 {
     if (g_laser.handle && !g_laserUploaded)
@@ -868,6 +1158,14 @@ static void UploadOverlays(Cmd& cmd)
             }
         g_vignetteUploaded = UploadImage(cmd, g_vignette, v, kVignetteOffset, UP_VIGNETTE);
     }
+    if (g_blind.handle && !g_blindUploaded)
+    {
+        /* four cells, 4 x 4 each: black at a quarter, a half, three quarters, all */
+        static uint32_t v[16 * 4];
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 16; x++) v[y * 16 + x] = (uint32_t)(64 * (x / 4 + 1) - (x / 4 == 3)) << 24;
+        g_blindUploaded = UploadImage(cmd, g_blind, v, kBlindOffset, UP_BLIND);
+    }
     if (g_panel.handle && InterlockedExchange(&g_panelDirty, 0))
     {
         static uint32_t copy[kPanelW * kPanelH];
@@ -887,6 +1185,7 @@ static void UploadOverlays(Cmd& cmd)
             ReleaseSRWLockShared(&g_panelLock);
             UploadImage(cmd, g_ovl[i], copy, OvlOffset(i), UP_OVL0 + i);
         }
+    FlushAtlas(cmd);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -920,7 +1219,7 @@ static bool OverlayLayer(int i, const Placed& placed, XrCompositionLayerQuad* qu
     quad->space = g_local;
     quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad->subImage.swapchain = g_ovl[i].handle;
-    quad->subImage.imageRect = {{0, 0}, {(int32_t)g_ovl[i].width, (int32_t)g_ovl[i].height}};
+    quad->subImage.imageRect = RectOf(g_ovl[i]);
     quad->pose = placed.ovl[i];
     float w = placed.ovlW[i];
     quad->size = {w, w * (float)g_ovl[i].height / (float)g_ovl[i].width};
@@ -941,7 +1240,7 @@ static bool LaserLayer(const Placed& placed, const XrPosef& head, XrCompositionL
     quad->space = g_local;
     quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad->subImage.swapchain = g_laser.handle;
-    quad->subImage.imageRect = {{0, 0}, {(int32_t)g_laser.width, (int32_t)g_laser.height}};
+    quad->subImage.imageRect = RectOf(g_laser);
     quad->pose = ToPose(QFromAxes(x, d, n), centre);
     quad->size = {0.005f, kLaserLength};
     return true;
@@ -990,7 +1289,7 @@ static int HudLayers(const XrPosef& head, uint32_t parts, const XrCompositionLay
     v.head = head;
     v.now = NowSeconds();
     v.parts = parts;
-    v.tanH = g_hudTanH; v.tanV = g_hudTanV;
+    v.tanH = GameHudAcross();
     v.w = g_hudW; v.h = g_hudH;
     if (panel) { v.panel = true; v.panelPose = panel->pose; v.panelW = panel->size.width; v.panelH = panel->size.height; }
     HudQuad q[HUD_QUADS];
@@ -1009,6 +1308,46 @@ static int HudLayers(const XrPosef& head, uint32_t parts, const XrCompositionLay
     return n;
 }
 
+/* The HUD's middle, taken off the pictures (hud.cpp HUD_OVER): as the game drew it, 30 m off at the place of the picture it goes
+ * with - what it marks is far away, and a projection of its own would be one more the runtime turns. The bands are left out, unless
+ * the HUD is the game's own; the stratagem list too while the codes float over the arm. */
+static int MidLayers(XrCompositionLayerQuad* quads)
+{
+    const float far_ = 30;
+    int k = 0;
+    for (int e = 0; e < g_midEyes; e++)
+    {
+        const Chain& c = g_midChain[e];
+        if (!g_midOn[e] || !c.released) continue;
+        Q q = ToQ(g_midPose[e].orientation);
+        V3 right = QRot(q, {1, 0, 0}), up = QRot(q, {0, 1, 0}), mid = ToV(g_midPose[e].position) + QRot(q, {0, 0, -1}) * far_;
+        const Span& s = g_midSpan[e];
+        /* (the game's own rows - health, compass, objectives, stamina - reach about 7% in from the top and the bottom; the bands taken
+         * for the visor or the arm are 17%. Cut at those, a thing's marker near your feet, low in the view, went out of this layer
+         * and back as the head moved: the user's "items on the floor flicker, hard to find". Cut at 9%.) */
+        int w = (int)c.width, h = (int)c.height, rows = (int)lroundf((float)h * 0.09f), side = (int)((float)w * 0.30f), low = (int)((float)h * 0.75f);
+        RECT r[2] = {{0, rows, w, h - rows}, {0, 0, 0, 0}};
+        int n = 1;
+        if (g_cfg.hud == HUD_GAME) r[0] = {0, 0, w, h};
+        else if (HudListUp()) { r[0] = {side, rows, w, h - rows}; r[1] = {0, low, side, h - rows}; n = 2; }
+        for (int i = 0; i < n; i++, k++)
+        {
+            quads[k] = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+            quads[k].layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            quads[k].space = g_local;
+            quads[k].eyeVisibility = g_midEyes == 1 ? XR_EYE_VISIBILITY_BOTH : e ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT;
+            quads[k].subImage.swapchain = c.handle;
+            quads[k].subImage.imageRect = {{(int32_t)r[i].left, (int32_t)r[i].top}, {(int32_t)(r[i].right - r[i].left), (int32_t)(r[i].bottom - r[i].top)}};
+            /* (the rectangle's middle as tangents of the camera's reach - lopsided, when the object held an eye's own) */
+            float x = (float)(r[i].left + r[i].right) / (2.0f * (float)w) * (s.l + s.r) - s.l, y = s.t - (float)(r[i].top + r[i].bottom) / (2.0f * (float)h) * (s.t + s.b);
+            V3 at = mid + right * (x * far_) + up * (y * far_);
+            quads[k].pose = {g_midPose[e].orientation, {at.x, at.y, at.z}};
+            quads[k].size = {(s.l + s.r) * far_ * (float)(r[i].right - r[i].left) / (float)w, (s.t + s.b) * far_ * (float)(r[i].bottom - r[i].top) / (float)h};
+        }
+    }
+    return k;
+}
+
 /* Comfort vignette: head-locked (view space), 40 cm ahead, wide enough to cover the edges of the view. */
 static bool VignetteLayer(XrCompositionLayerQuad* quad)
 {
@@ -1018,7 +1357,7 @@ static bool VignetteLayer(XrCompositionLayerQuad* quad)
     quad->space = g_view;
     quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad->subImage.swapchain = g_vignette.handle;
-    quad->subImage.imageRect = {{0, 0}, {128, 128}};
+    quad->subImage.imageRect = RectOf(g_vignette);
     quad->pose = {{0, 0, 0, 1}, {0, 0, -0.4f}};
     quad->size = {1.3f, 1.3f};
     return true;
@@ -1026,13 +1365,44 @@ static bool VignetteLayer(XrCompositionLayerQuad* quad)
 
 void XrSetVignette(bool on) { InterlockedExchange(&g_vignetteOn, on ? 1 : 0); }
 
+/* The blind: head-locked black over everything, in four steps, while the eye is where none should be - under the Helldiver's
+ * feet, or the head pushed on past where the body lets it lean (the user: "try to not let the camera cross these thresholds
+ * or show black instead of the behind the texture world"). */
+void XrSetBlind(float amount) { InterlockedExchange(&g_blindLevel, (LONG)lroundf(Clampf(amount, 0, 1) * 4)); }
+static bool BlindLayer(XrCompositionLayerQuad* quad)
+{
+    LONG level = g_blindLevel;
+    if (level <= 0 || !g_blind.released) return false;
+    *quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    quad->space = g_view;
+    quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad->subImage.swapchain = g_blind.handle;
+    quad->subImage.imageRect = {{g_blind.ax + (int32_t)(level - 1) * 4 + 1, g_blind.ay + 1}, {2, 2}};
+    quad->pose = {{0, 0, 0, 1}, {0, 0, -0.2f}};
+    quad->size = {2.0f, 2.0f};
+    return true;
+}
+
+static volatile LONG g_screenHidden;
+void XrHideScreen(bool hide) { InterlockedExchange(&g_screenHidden, hide ? 1 : 0); }
+/* (0.36.1) the last picture of a scene around you kept while the game swaps its worlds and loads (nothing of a world can be
+ * drawn then): a still view all around, not the small console the user called "a small floating screen" */
+static volatile LONG g_keepAround;
+void XrKeepAround(bool keep) { InterlockedExchange(&g_keepAround, keep ? 1 : 0); }
+
 /* Menus: the game's own image, flat, at a fixed place in the room; as big as a 16:9 screen cinema_width_m wide whatever
  * its shape (0.16: the menus keep the square VR window, 1.8 m a side at the default 2.4). */
 static bool CinemaLayer(XrCompositionLayerQuad* quad)
 {
-    const Chain& c = g_screenNew && g_screen.handle ? g_screen : g_eyeChain[0];
+    /* (a picture to keep that is not there any more - play came between: the screen after all, never black) */
+    if (g_screenHidden && (g_around || !g_keepAround)) return false;
+    /* (the war table's sheet: its last picture stays between new ones - the game's own picture never stands in for it) */
+    if (HudLayerMode() == HUD_WHOLE && !g_screenSheet) return false;
+    const Chain& c = (g_screenNew || g_screenSheet) && g_screen.handle ? g_screen : g_eyeChain[0];
     if (!g_eyeReady[0] || !c.handle) return false;
     *quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    if (g_screenSheet && &c == &g_screen) quad->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     quad->space = g_local;
     quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad->subImage.swapchain = c.handle;
@@ -1199,6 +1569,7 @@ static void HandleEvents()
         {
             g_state = ((XrEventDataSessionStateChanged*)&event)->state;
             LOG("session state %d", (int)g_state);
+            if (g_state == XR_SESSION_STATE_FOCUSED) LogInteractionProfile();
             if (g_state == XR_SESSION_STATE_READY && !g_running)
             {
                 XrSessionBeginInfo begin = {XR_TYPE_SESSION_BEGIN_INFO};
@@ -1222,6 +1593,7 @@ static void HandleEvents()
                 return;
             }
         }
+        else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) LogInteractionProfile();
         else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING)
         {
             LOG("the OpenXR runtime is going away; F11 starts VR again once it is back");
@@ -1239,11 +1611,25 @@ struct LayerSet
 {
     XrCompositionLayerProjectionView views[2];
     XrCompositionLayerProjection layer;
-    XrCompositionLayerQuad laser, panel, cinema, vignette, ovl[OVL_COUNT], hud[HUD_QUADS];
-    const XrCompositionLayerBaseHeader* list[6 + OVL_COUNT + HUD_QUADS];
+    XrCompositionLayerQuad laser, panel, cinema, vignette, blind, ovl[OVL_COUNT], hud[HUD_QUADS], mid[4];
+    const XrCompositionLayerBaseHeader* list[11 + OVL_COUNT + HUD_QUADS];
     uint32_t count = 0;
-    void Add(const void* layer) { if (count < g_maxLayers && count < sizeof list / sizeof *list) list[count++] = (const XrCompositionLayerBaseHeader*)layer; }
+    uint32_t dropped = 0;
+    void Add(const void* layer) { if (count < g_maxLayers && count < sizeof list / sizeof *list) list[count++] = (const XrCompositionLayerBaseHeader*)layer; else dropped++; }
 };
+
+/* A picture's part that eye v sees, as the runtime has its view, and that view as the layer's field of view (Meta's runtime lays what
+ * it is given over just that). A picture that does not reach that far all round is sent whole: there is nothing to cut. */
+static void CropView(int v, const Span& s, XrCompositionLayerProjectionView* view)
+{
+    if (!g_viewsKnown) return;
+    Span w = g_viewSpan[v];
+    if (w.l > s.l || w.r > s.r || w.b > s.b || w.t > s.t) return;
+    float W = (float)view->subImage.imageRect.extent.width, H = (float)view->subImage.imageRect.extent.height, pw = W / (s.l + s.r), ph = H / (s.t + s.b);
+    int x0 = (int)lroundf((s.l - w.l) * pw), x1 = (int)lroundf((s.l + w.r) * pw), y0 = (int)lroundf((s.t - w.t) * ph), y1 = (int)lroundf((s.t + w.b) * ph);
+    view->subImage.imageRect = {{x0, y0}, {x1 - x0, y1 - y0}};
+    view->fov = {-atanf(s.l - (float)x0 / pw), atanf((float)x1 / pw - s.l), atanf(s.t - (float)y0 / ph), -atanf((float)y1 / ph - s.t)};
+}
 
 static void BuildLayers(Cmd& cmd, XrTime when, bool cinemaMode, LayerSet& ls)
 {
@@ -1259,14 +1645,14 @@ static void BuildLayers(Cmd& cmd, XrTime when, bool cinemaMode, LayerSet& ls)
              * around it) */
             int from = around ? 1 : g_shownStereo && g_eyeReady[1] ? v : 0;
             const Chain& c = g_eyeChain[from];
-            float halfV = (around ? g_aroundFov : g_eyeFov[from]) * 0.5f;
-            float halfH = atanf(tanf(halfV) * (float)c.width / (float)c.height);
+            const Span& s = around ? g_aroundSpan : g_eyeSpan[from];
             ls.views[v] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
             ls.views[v].pose = around ? g_aroundPose : g_eyePose[from];
-            ls.views[v].fov = {-halfH, halfH, halfV, -halfV};
+            ls.views[v].fov = {-atanf(s.l), atanf(s.r), atanf(s.t), -atanf(s.b)};
             ls.views[v].subImage.swapchain = c.handle;
             ls.views[v].subImage.imageRect = {{0, 0}, {(int32_t)c.width, (int32_t)c.height}};
             ls.views[v].subImage.imageArrayIndex = 0;
+            if (g_cropViews) CropView(v, s, &ls.views[v]);
         }
         ls.layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         ls.layer.space = g_local;
@@ -1281,11 +1667,13 @@ static void BuildLayers(Cmd& cmd, XrTime when, bool cinemaMode, LayerSet& ls)
     else PlacedNow(&placed);
     if (cinemaMode)
     {
-        if (around && OverlayLayer(OVL_FRAME, placed, &ls.ovl[OVL_FRAME])) ls.Add(&ls.ovl[OVL_FRAME]);
+        if (around && !g_screenHidden && !g_screenSheet && OverlayLayer(OVL_FRAME, placed, &ls.ovl[OVL_FRAME])) ls.Add(&ls.ovl[OVL_FRAME]);
         if (CinemaLayer(&ls.cinema)) ls.Add(&ls.cinema);
         for (int i = OVL_TAB; i <= OVL_NOTICE; i++) if (OverlayLayer(i, placed, &ls.ovl[i])) ls.Add(&ls.ovl[i]);
         return;
     }
+    int mid = MidLayers(ls.mid);
+    for (int i = 0; i < mid; i++) ls.Add(&ls.mid[i]);
     if (VignetteLayer(&ls.vignette)) ls.Add(&ls.vignette);
     bool panel = PanelLayer(when, placed, &ls.panel);
     int hud = haveHead ? HudLayers(head, placed.hud, panel ? &ls.panel : NULL, ls.hud) : 0;
@@ -1294,10 +1682,16 @@ static void BuildLayers(Cmd& cmd, XrTime when, bool cinemaMode, LayerSet& ls)
     if (panel) { ls.Add(&ls.panel); g_statPanel++; }
     for (int i = 0; i < OVL_COUNT; i++)
         if (i != OVL_FRAME && OverlayLayer(i, placed, &ls.ovl[i])) ls.Add(&ls.ovl[i]);
+    if (BlindLayer(&ls.blind)) ls.Add(&ls.blind);
 }
 
 static void EndFrame(const XrFrameState& frame, LayerSet& ls)
 {
+    if (ls.dropped)
+    {
+        static ULONGLONG next;
+        if (GetTickCount64() >= next) { next = GetTickCount64() + 10000; LOG("xr: %u layers left out this frame: the runtime takes %u at most", ls.dropped, g_maxLayers); }
+    }
     XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
     endInfo.displayTime = frame.predictedDisplayTime;
     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -1328,11 +1722,13 @@ static void MarkProbe(IDXGISwapChain3* chain);
 static ID3D12Resource* g_cap[4];   /* each frame's copy: the one picture, or the left eye's */
 static ID3D12Resource* g_capR[4];  /* ... and the second picture, when the game drew two (eyes.cpp) */
 static ID3D12Resource* g_capHud[4]; /* ... and the HUD's bands, once there are any (hud.cpp) */
+static ID3D12Resource* g_capWhole[4]; /* ... and its whole layer, at the war table (hud.cpp HUD_WHOLE) */
 static UINT64 g_capW;
 static UINT g_capH;
 static DXGI_FORMAT g_capFormat;
 static UINT64 g_capRead[4];        /* the frame thread's fence value after its last copy out of the slot */
 static int g_capNext;
+static HANDLE g_capNew;            /* set at each new copy: the frame thread waits for it when each picture is sent once */
 /* depth: the game's depth of that frame was copied beside it (stereo.cpp); right: the right eye's picture (eyes.cpp) */
 struct CapRecord
 {
@@ -1341,7 +1737,7 @@ struct CapRecord
     uint32_t serial = 0;
     uint32_t w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    bool depth = false, right = false, hud = false;
+    bool depth = false, right = false, hud = false, whole = false;
 };
 static CapRecord g_capLatest;
 static uint32_t g_capSerial, g_capShown;
@@ -1357,6 +1753,7 @@ static void FreeCaptures()
     for (auto& t : g_cap) { if (t) t->Release(); t = NULL; }
     for (auto& t : g_capR) { if (t) t->Release(); t = NULL; }
     for (auto& t : g_capHud) { if (t) t->Release(); t = NULL; }
+    for (auto& t : g_capWhole) { if (t) t->Release(); t = NULL; }
     g_capW = 0;
     g_capH = 0;
     g_capFormat = DXGI_FORMAT_UNKNOWN;
@@ -1403,6 +1800,7 @@ static bool EnsureCaptures(const D3D12_RESOURCE_DESC& bb)
     for (auto& t : g_cap) { if (t) t->Release(); t = NULL; }
     for (auto& t : g_capR) { if (t) t->Release(); t = NULL; }
     for (auto& t : g_capHud) { if (t) t->Release(); t = NULL; }
+    for (auto& t : g_capWhole) { if (t) t->Release(); t = NULL; }
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
     D3D12_RESOURCE_DESC d = {};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -1444,6 +1842,18 @@ static bool EnsureHudCaptures(ID3D12Resource* bands)
     return true;
 }
 
+static bool EnsureWholeCaptures(ID3D12Resource* whole)
+{
+    if (g_capWhole[3]) return true; /* (the picture's size, as the frames' copies) */
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC d = whole->GetDesc();
+    for (auto& t : g_capWhole)
+        if (!t && FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, __uuidof(ID3D12Resource), (void**)&t)))
+        { t = NULL; return false; }
+    return true;
+}
+
+static volatile LONG g_capMade;
 /* The render thread: this present's frame into a free copy, published with its pose. */
 static bool CaptureFrame(IDXGISwapChain3* chain, const PoseEntry& pose)
 {
@@ -1482,14 +1892,20 @@ static bool CaptureFrame(IDXGISwapChain3* chain, const PoseEntry& pose)
                 bool haveRight = right && CopyInto(g_cmdRender, right, D3D12_RESOURCE_STATE_COPY_SOURCE, g_capR[slot], D3D12_RESOURCE_STATE_COPY_SOURCE);
                 ID3D12Resource* bands = (pose.flags & POSE_CINEMA) ? NULL : HudBands((int)desc.Width, (int)desc.Height);
                 bool haveHud = bands && EnsureHudCaptures(bands) && CopyInto(g_cmdRender, bands, D3D12_RESOURCE_STATE_COPY_SOURCE, g_capHud[slot], D3D12_RESOURCE_STATE_COPY_SOURCE);
+                ID3D12Resource* whole = HudLayerMode() == ((pose.flags & POSE_CINEMA) ? HUD_WHOLE : HUD_OVER) ? HudWhole((int)desc.Width, (int)desc.Height) : NULL;
+                bool haveWhole = whole && EnsureWholeCaptures(whole) && CopyInto(g_cmdRender, whole, D3D12_RESOURCE_STATE_COPY_SOURCE, g_capWhole[slot], D3D12_RESOURCE_STATE_COPY_SOURCE);
                 /* the game's depth of this frame beside it (taken where DLSS got it, before this present) */
                 bool depth = false;
-                if (g_cfg.stereo == 2 && !(pose.flags & POSE_CINEMA) && BeginList(g_cmdRender))
+                if ((pose.eye >= 0 || g_cfg.stereo == 2 || g_labTruth) && !(pose.flags & POSE_CINEMA) && BeginList(g_cmdRender))
                 {
                     depth = StereoCopyDepth(g_cmdRender.list, slot);
                     if (depth) SubmitList(g_cmdRender);
                     else g_cmdRender.list->Close();
                 }
+                /* (one eye's picture without its depth: the other eye's cannot be made from it - the headset keeps the last pair) */
+                static int noDepth;
+                if (pose.eye < 0 || depth) noDepth = 0;
+                else if (++noDepth <= 4) { bb->Release(); return false; }
                 g_capNext = (slot + 1) % 4;
                 AcquireSRWLockExclusive(&g_capLock);
                 g_capLatest.slot = slot;
@@ -1501,7 +1917,10 @@ static bool CaptureFrame(IDXGISwapChain3* chain, const PoseEntry& pose)
                 g_capLatest.depth = depth;
                 g_capLatest.right = haveRight;
                 g_capLatest.hud = haveHud;
+                g_capLatest.whole = haveWhole;
                 ReleaseSRWLockExclusive(&g_capLock);
+                InterlockedIncrement(&g_capMade);
+                if (g_capNew) SetEvent(g_capNew);
                 ok = true;
             }
         }
@@ -1527,7 +1946,7 @@ static void PresentFrame(IDXGISwapChain3* chain)
         {
             /* nothing pushed (VR control off): the game's own view, at the head */
             XrPosef head;
-            if (LocateIn(g_view, (XrTime)g_lastDisplayTime, &head)) { pose = PoseEntry(); pose.pose = head; pose.fov = g_cfg.verticalFovDeg * kDeg; havePose = true; }
+            if (LocateIn(g_view, (XrTime)g_lastDisplayTime, &head)) { pose = PoseEntry(); pose.eye = -1; pose.pose = head; pose.fov = g_cfg.verticalFovDeg * kDeg; havePose = true; }
         }
         if (havePose) CaptureFrame(chain, pose);
     }
@@ -1535,11 +1954,26 @@ static void PresentFrame(IDXGISwapChain3* chain)
     MarkProbe(chain);
 }
 
+/* (stereo=3) how many of the game's frames pass for one the headset is shown: with every second one shown, the eyes drawn by turns would
+ * show one eye alone - so each is drawn as often in a row (game.cpp) */
+static volatile LONG g_capTaken, g_perShown = 1;
+int XrFramesPerShown() { return (int)g_perShown; }
+static void CountShown()
+{
+    static double since = -1;
+    double now = NowSeconds();
+    if (since < 0) since = now;
+    if (now - since < 0.5) return;
+    since = now;
+    LONG made = InterlockedExchange(&g_capMade, 0), taken = InterlockedExchange(&g_capTaken, 0);
+    if (taken > 4) InterlockedExchange(&g_perShown, (LONG)Clampf((float)lroundf((float)made / (float)taken), 1, 4));
+}
+
 static bool TakeCapture(CapRecord* out)
 {
     AcquireSRWLockExclusive(&g_capLock);
     bool fresh = g_capLatest.slot >= 0 && g_capLatest.serial != g_capShown;
-    if (fresh) { *out = g_capLatest; g_capReading = out->slot; }
+    if (fresh) { *out = g_capLatest; g_capReading = out->slot; InterlockedIncrement(&g_capTaken); CountShown(); }
     ReleaseSRWLockExclusive(&g_capLock);
     return fresh;
 }
@@ -1556,11 +1990,19 @@ static void DoneCapture(const CapRecord& rec, UINT64 readFence)
 /* the headset's beat for the pacing: when the frame thread's waits return, smoothed, and the period (QPC ticks) */
 static volatile LONG64 g_beatQpc, g_beatPeriod;
 static volatile LONG g_beatFresh, g_beatRepeat; /* headset frames with a new image / the old one again (pacing) */
+/* the period the runtime asks for frames at, as given (not the display's): steady for 3 s, it is the cadence the headset takes
+ * images on - Virtual Desktop's Synchronous Spacewarp asks for every second display frame, steadily */
+static volatile LONG64 g_rawSteady;  /* that period while steady (QPC), else 0 */
 static void NoteBeat(LONG64 now, XrDuration periodNs)
 {
     LONG64 period = periodNs > 0 ? MsQpc((double)periodNs / 1e6) : 0;
     LONG64 beat = g_beatQpc;
     if (period <= 0) return;
+    {
+        static LONG64 raw, rawSince;
+        if (!raw || llabs(period - raw) > raw / 50) { raw = period; rawSince = now; InterlockedExchange64(&g_rawSteady, 0); }
+        else if (now - rawSince > MsQpc(3000.0)) InterlockedExchange64(&g_rawSteady, raw);
+    }
     /* the display's own period: the shortest the runtime gave in the last 10 s. SteamVR gives a multiple of it while it
      * throttles a slow game (test10's log: 6.9, 13.9, 20.8 ... 41.7 ms); paced to that, the game was held as slow as the
      * throttle, which then stayed (24 to 36 frames a second) */
@@ -1598,14 +2040,20 @@ static void ScreenPicture(const CapRecord& rec)
     g_screenNew = false;
     DXGI_FORMAT f = g_eyeChain[0].format;
     if (g_screen.handle && (g_screen.width != rec.w || g_screen.height != rec.h || g_screen.format != f)) DestroyChain(g_screen);
+    if (IsHdr(rec.format)) return; /* (the eye's picture of it, already turned into a plain one, stands in) */
     if (!g_screen.handle && !failed) failed = !MakeChain(g_screen, rec.w, rec.h, f, "menu screen", 2);
+    /* (at the war table: the game's HUD layer alone, see-through - its cards, not its picture of the globe; a frame without
+     * it keeps the last one) */
+    bool sheet = rec.whole && g_capWhole[rec.slot];
+    if (!sheet && HudLayerMode() == HUD_WHOLE) return;
     uint32_t at = 0;
     if (!g_screen.handle || !AcquireImage(g_screen, &at)) return;
     ID3D12Resource* image = g_screen.images[at];
-    bool ok = CopyInto(g_cmdFrame, g_cap[rec.slot], D3D12_RESOURCE_STATE_COPY_SOURCE, image, D3D12_RESOURCE_STATE_RENDER_TARGET) && BeginList(g_cmdFrame);
+    ID3D12Resource* from = sheet ? g_capWhole[rec.slot] : g_cap[rec.slot];
+    bool ok = CopyInto(g_cmdFrame, from, D3D12_RESOURCE_STATE_COPY_SOURCE, image, D3D12_RESOURCE_STATE_RENDER_TARGET) && BeginList(g_cmdFrame);
     if (ok)
     {
-        ok = StereoHalf(g_cmdFrame.list, rec.slot, g_cap[rec.slot], image, f, rec.w, rec.h);
+        ok = StereoHalf(g_cmdFrame.list, rec.slot, from, image, f, rec.w, rec.h);
         if (ok) ok = SubmitList(g_cmdFrame);
         else g_cmdFrame.list->Close();
     }
@@ -1613,6 +2061,47 @@ static void ScreenPicture(const CapRecord& rec)
     p_xrReleaseSwapchainImage(g_screen.handle, &release);
     if (!ok) failed = true;
     g_screenNew = ok;
+    if (ok) g_screenSheet = sheet;
+}
+
+/* a frame's picture into an eye's image: as it is, or an HDR one turned into a plain one */
+static bool PictureInto(const CapRecord& rec, ID3D12Resource* from, ID3D12Resource* image, int which)
+{
+    if (!IsHdr(rec.format)) return CopyInto(g_cmdFrame, from, D3D12_RESOURCE_STATE_COPY_SOURCE, image, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (!BeginList(g_cmdFrame)) return false;
+    if (!StereoTone(g_cmdFrame.list, rec.slot * 2 + which, from, rec.format, image, g_eyeChain[0].format, rec.w, rec.h)) { g_cmdFrame.list->Close(); return false; }
+    return SubmitList(g_cmdFrame);
+}
+
+/* one eye's picture (the eyes drawn by turns) and the other's made from it (stereo.cpp) */
+static bool TurnsInto(const CapRecord& rec, const uint32_t index[2], bool truth = false)
+{
+    if (!BeginList(g_cmdFrame)) return false;
+    StereoTurnIn in;
+    in.slot = rec.slot;
+    in.serial = rec.serial;
+    in.drawn = truth ? 0 : rec.pose.eye;
+    in.bodies = rec.pose.bodies;
+    in.color = g_cap[rec.slot];
+    in.eye[0] = g_eyeChain[0].images[index[0]];
+    in.eye[1] = g_eyeChain[1].images[index[1]];
+    in.format = g_eyeChain[0].format;
+    in.width = rec.w;
+    in.height = rec.h;
+    for (int e = 0; e < 2; e++) in.span[e] = rec.pose.spans ? rec.pose.span[e] : SpanOf(rec.pose.fov, (float)rec.w / (float)rec.h);
+    in.right = rec.pose.right; in.up = rec.pose.up; in.ahead = rec.pose.ahead; in.at = rec.pose.at;
+    in.eyeHalf = EyeHalf() / g_cfg.worldScale;
+    in.zNear = rec.pose.zNear;
+    in.zFar = rec.pose.zFar;
+    in.nearest = g_cfg.stereoNearM;
+    if (!(truth ? StereoTruth(g_cmdFrame.list, in, g_capR[rec.slot]) : StereoTurn(g_cmdFrame.list, in))) { g_cmdFrame.list->Close(); return false; }
+    if (!SubmitList(g_cmdFrame)) return false;
+    if (StereoSnapPending())
+    {
+        WaitCmd(g_cmdFrame, g_cmdFrame.value);
+        StereoSnapDone(in.format != DXGI_FORMAT_B8G8R8A8_UNORM && in.format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    }
+    return true;
 }
 
 static bool WarpInto(const CapRecord& rec, const uint32_t index[2])
@@ -1643,8 +2132,30 @@ static bool WarpInto(const CapRecord& rec, const uint32_t index[2])
 
 /* The frame thread, once per headset frame: wait, the newest frame copy into the eye's swapchain (stereo: both eyes'
  * pictures made from it), the layers, end. */
+/* Each picture sent once (frame_generation): a program between the mod and the headset that makes pictures in between compares each with
+ * the one before. The same one sent again - the mod does that whenever the game is slower than the headset, two frames of three in a
+ * user's 3D log - shows it no movement, then twice as much: the testers' stutter at each turn of the head. So the frame thread goes
+ * round once for each picture of the game's; with none for 100 ms (the game loads) the last one goes out again, so the headset's
+ * software does not take the mod for gone. */
+static volatile LONG g_statHeld;
+static void WaitForPicture()
+{
+    if (!g_capNew) g_capNew = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (int i = 0; i < 25 && g_capNew; i++)
+    {
+        AcquireSRWLockShared(&g_capLock);
+        bool fresh = g_capLatest.slot >= 0 && g_capLatest.serial != g_capShown;
+        ReleaseSRWLockShared(&g_capLock);
+        if (fresh || g_frameStop) return;
+        WaitForSingleObject(g_capNew, 4);
+    }
+    InterlockedIncrement(&g_statHeld);
+}
+
 static void FrameOnce()
 {
+    bool once = XrFrameGenOn();
+    if (once) WaitForPicture();
     XrFrameWaitInfo wi = {XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs = {XR_TYPE_FRAME_STATE};
     XrResult r = p_xrWaitFrame(g_session, &wi, &fs);
@@ -1664,6 +2175,15 @@ static void FrameOnce()
     if (XR_FAILED(r)) { static int n; if (n++ < 10) LOG("xrWaitFrame failed (%s)", XrStr(r)); Sleep(5); return; }
     NoteBeat(Qpc(), fs.predictedDisplayPeriod);
     NoteWait(fs.predictedDisplayTime);
+    /* (the frame lock counts the headset's frames that got no new picture: sent once, they go by without a round of this thread) */
+    if (once)
+    {
+        static LONG64 last;
+        LONG64 now = Qpc(), period = g_beatPeriod;
+        LONG n = last && period > 0 && now - last < MsQpc(500) ? (LONG)((now - last + period / 2) / period) - 1 : 0;
+        if (n > 0) InterlockedExchangeAdd(&g_beatRepeat, n);
+        last = now;
+    }
     InterlockedExchange64(&g_lastDisplayTime, fs.predictedDisplayTime);
     InterlockedExchange64(&g_lastPeriod, fs.predictedDisplayPeriod);
     XrFrameBeginInfo bi = {XR_TYPE_FRAME_BEGIN_INFO};
@@ -1678,8 +2198,9 @@ static void FrameOnce()
          * menu's flat screen or the lab's marker frame */
         bool flat = (rec.pose.flags & (POSE_CINEMA | POSE_MARKED)) != 0;
         bool both = rec.right && !flat, around = rec.right && (rec.pose.flags & (POSE_CINEMA | POSE_MARKED)) == POSE_CINEMA;
-        bool stereo = !both && rec.depth && g_cfg.stereo == 2 && rec.pose.zNear > 0 && !flat;
-        int eyes = both || stereo || around ? 2 : 1;
+        bool made = !both && rec.depth && rec.pose.zNear > 0 && !flat && !IsHdr(rec.format), turns = made && rec.pose.eye >= 0;
+        bool stereo = made && !turns && g_cfg.stereo == 2;
+        int eyes = both || stereo || turns || around ? 2 : 1;
         uint32_t index[2] = {0, 0};
         bool acquired[2] = {false, false};
         for (int e = 0; e < eyes; e++)
@@ -1688,16 +2209,19 @@ static void FrameOnce()
         if (acquired[0] && (eyes == 1 || acquired[1]))
         {
             if (stereo) done = WarpInto(rec, index);
+            else if (turns) done = TurnsInto(rec, index);
+            else if (g_labTruth && both && rec.depth && !IsHdr(rec.format) && TurnsInto(rec, index, true)) done = true;
             else
             {
-                done = CopyInto(g_cmdFrame, g_cap[rec.slot], D3D12_RESOURCE_STATE_COPY_SOURCE, g_eyeChain[0].images[index[0]], D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if (both || around) done = done && CopyInto(g_cmdFrame, g_capR[rec.slot], D3D12_RESOURCE_STATE_COPY_SOURCE, g_eyeChain[1].images[index[1]], D3D12_RESOURCE_STATE_RENDER_TARGET);
+                done = PictureInto(rec, g_cap[rec.slot], g_eyeChain[0].images[index[0]], 0);
+                if (both || around) done = done && PictureInto(rec, g_capR[rec.slot], g_eyeChain[1].images[index[1]], 1);
             }
         }
         XrSwapchainImageReleaseInfo release = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         for (int e = 0; e < eyes; e++)
             if (acquired[e]) p_xrReleaseSwapchainImage(g_eyeChain[e].handle, &release);
         g_screenNew = false;
+        if (!(rec.pose.flags & POSE_CINEMA)) g_screenSheet = false;
         if (done && (rec.pose.flags & POSE_CINEMA)) ScreenPicture(rec);
         if (done && rec.hud)
         {
@@ -1719,8 +2243,34 @@ static void FrameOnce()
                 p_xrReleaseSwapchainImage(g_hudChain.handle, &release);
                 g_hudW = (int)rec.w;
                 g_hudH = (int)rec.h;
-                g_hudTanV = tanf(rec.pose.fov * 0.5f);
-                g_hudTanH = g_hudTanV * (float)rec.w / (float)rec.h;
+            }
+        }
+        if (done && !flat)
+        {
+            /* its middle, when it was taken off the pictures (hud.cpp HUD_OVER): from the camera its markers were placed for (game.cpp
+             * Tick) - by turns, for the eye that camera stood at; the other eye keeps its own from a frame before */
+            int slot = turns && rec.pose.hudCam && rec.pose.hudEye >= 0 ? rec.pose.hudEye : 0;
+            if (!rec.whole) g_midOn[0] = g_midOn[1] = false;
+            if (rec.whole && g_midEyes != (turns ? 2 : 1)) { g_midEyes = turns ? 2 : 1; g_midOn[0] = g_midOn[1] = false; }
+            if (rec.whole && turns && !(rec.pose.hudCam && rec.pose.hudEye >= 0)) slot = -1; /* (not known: the eyes keep theirs) */
+            uint32_t at = 0;
+            static bool failed;
+            Chain* c = slot >= 0 ? &g_midChain[slot] : NULL;
+            if (c && rec.whole && c->handle && (c->width != rec.w || c->height != rec.h)) DestroyChain(*c);
+            if (c && rec.whole && !c->handle && !failed)
+            {
+                const DXGI_FORMAT wants[2] = {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM};
+                DXGI_FORMAT f = PickFormat(wants, 2);
+                failed = f == DXGI_FORMAT_UNKNOWN || !MakeChain(*c, rec.w, rec.h, f, slot ? "HUD's middle, the right eye's" : "HUD's middle");
+            }
+            if (c && rec.whole && c->handle && AcquireImage(*c, &at))
+            {
+                g_midOn[slot] = CopyInto(g_cmdFrame, g_capWhole[rec.slot], D3D12_RESOURCE_STATE_COPY_SOURCE, c->images[at], D3D12_RESOURCE_STATE_RENDER_TARGET);
+                c->released = g_midOn[slot] || c->released;
+                p_xrReleaseSwapchainImage(c->handle, &release);
+                bool cam = rec.pose.hudCam && !g_midOld;
+                g_midPose[slot] = cam ? rec.pose.hudPose : rec.pose.pose;
+                g_midSpan[slot] = cam && rec.pose.hudLop ? rec.pose.hudSpan : SpanOf(cam ? rec.pose.hudFov : rec.pose.fov, (float)rec.w / (float)rec.h);
             }
         }
         if (done)
@@ -1731,22 +2281,25 @@ static void FrameOnce()
             /* the world around a menu's screen: its last picture stays through a few frames without a new one */
             static int without;
             without = around ? 0 : without + 1;
-            g_around = around || (g_around && (rec.pose.flags & POSE_CINEMA) && (rec.pose.flags & POSE_BOTH) && without < 20);
-            if (around) { g_aroundPose = rec.pose.pose; g_aroundFov = rec.pose.fov; }
+            g_around = around || (g_around && (rec.pose.flags & POSE_CINEMA) && (((rec.pose.flags & POSE_BOTH) && without < 20) || g_keepAround));
+            Span symmetric = SpanOf(rec.pose.fov, (float)rec.w / (float)rec.h);
+            if (around) { g_aroundPose = rec.pose.pose; g_aroundSpan = rec.pose.spans ? rec.pose.span[0] : symmetric; }
             /* each eye where its picture was made from: the head's place, half the eyes' distance to either side */
             XrPosef head = rec.pose.pose;
-            V3 right = QRot(ToQ(head.orientation), {1, 0, 0}) * (both || (rec.pose.flags & POSE_BOTH) ? EyeHalf() : stereo ? EyeHalf() * g_cfg.stereoStrength / g_cfg.worldScale : 0.0f);
+            bool apart = both || turns;
+            V3 right = QRot(ToQ(head.orientation), {1, 0, 0}) * (apart || (rec.pose.flags & POSE_BOTH) ? EyeHalf() : stereo ? EyeHalf() * g_cfg.stereoStrength / g_cfg.worldScale : 0.0f);
             for (int e = 0; e < 2; e++)
             {
                 /* (the right eye's picture missing: both see the left's, from its place) */
                 g_eyePose[e] = head;
-                V3 p = ToV(head.position) + right * (e && (both || stereo) ? 1.0f : -1.0f);
+                V3 p = ToV(head.position) + right * (e && (apart || stereo) ? 1.0f : -1.0f);
                 g_eyePose[e].position = {p.x, p.y, p.z};
-                g_eyeFov[e] = rec.pose.fov;
+                /* (one eye's picture alone, drawn for one eye by turns: both see it, as far as it reaches) */
+                g_eyeSpan[e] = !rec.pose.spans || flat ? symmetric : rec.pose.span[apart ? e : rec.pose.eye >= 0 ? rec.pose.eye : 0];
             }
-            g_shownStereo = both || stereo;
+            g_shownStereo = apart || stereo;
             g_eyeReady[0] = true;
-            g_eyeReady[1] = g_eyeReady[1] || both || stereo || around;
+            g_eyeReady[1] = g_eyeReady[1] || apart || stereo || around;
             g_lastCinema = (rec.pose.flags & POSE_CINEMA) != 0;
             NotePrediction(fs.predictedDisplayTime, rec.pose.base);
             if (g_xrSubmitTag >= 0 || g_markLeft > 0) InterlockedExchange(&g_xrSubmitTag, (rec.pose.flags & POSE_MARKED) ? 1 : 0);
@@ -1819,7 +2372,7 @@ static int g_div;                  /* headset frames per game frame; 0 unlocked 
 static bool g_paceArmed;            /* the lock was set up (frame_lock on) */
 static double g_latMs = -1, g_latDev = 2;   /* L: start to present, ms (mean, mean deviation) */
 static double g_offsetMs;           /* the start's offset after the beat */
-static double g_probeAt, g_probeBack = 5, g_windowAt;
+static double g_probeAt, g_probeBack = 5, g_windowAt, g_upAt = -100, g_blindAt;
 static int g_badWindows;            /* two-second windows in a row without enough new frames (a hitch makes one) */
 static int g_probeFrom = -1;        /* trying a faster step: the step to fall back to (-1 none) */
 static double g_paceTarget;         /* the frame rate the lock aims at: the headset's rate over the best step; 0 unknown */
@@ -1860,7 +2413,48 @@ static void SleepUntilQpc(LONG64 target)
     while (Qpc() < target) YieldProcessor();
 }
 
-static const char* StepName(int div) { return div < 0 ? "starting" : div == 0 ? "unlocked" : div == 1 ? "a frame every headset frame" : "a frame every second headset frame"; }
+static const char* StepName(int div)
+{
+    return div < 0 ? "starting" : div == 0 ? "unlocked" : div == 1 ? "a frame every headset frame" : div == 2 ? "a frame every second headset frame"
+        : div == 3 ? "a frame every third headset frame" : "a frame every fourth headset frame";
+}
+/* The steps the lock may take (0.34): every 1st to 4th frame the headset takes, never under 29 a second - frames the
+ * headset takes: while the runtime steadily asks for every second display frame (Virtual Desktop's spacewarp), a game frame
+ * between two of those is shown unevenly. Up to 0.33 it went from every frame straight to unlocked unless
+ * half the display's rate was 44 or more: at 72 or 60 Hz the lock never tried 36 or 30 a second (the user: "unlocked fps
+ * seems very unstable ... and also when setting Hz below 90"). */
+static bool StepOk(int div, double rate, int k) { return div >= k && div <= 4 && rate / div >= 29; }
+static int FirstStep(double rate, int k) { for (int d = 1; d <= 4; d++) if (StepOk(d, rate, k)) return d; return 0; }
+static int SlowerStep(int div, double rate, int k) { for (int d = div + 1; d <= 4; d++) if (StepOk(d, rate, k)) return d; return 0; }
+static int FasterStep(int div, double rate, int k) { for (int d = (div ? div : 5) - 1; d >= 1; d--) if (StepOk(d, rate, k)) return d; return 0; }
+/* (stereo=3) both eyes drawn for a while - the gun up to the eye: a frame costs as much as with 3D on, and back. The lock steps along at
+ * once, to the step each had last; else it fell behind for seconds (56 of 90 frames new), and back down took the slow step for good: a
+ * frame's own time at that step says nothing of the faster one (the 0.39 lab). */
+static volatile LONG g_paceHeavy;
+void XrPaceHeavy(bool heavy) { InterlockedExchange(&g_paceHeavy, heavy ? 1 : 0); }
+static void SetDiv(int div, const char* why);
+static void HeavySteps(double rate, int k)
+{
+    static bool was;
+    static int light, heavy;
+    bool now = g_paceHeavy != 0;
+    if (now == was) return;
+    was = now;
+    if (g_div <= 0) return;
+    if (now)
+    {
+        light = g_div;
+        int d = heavy > g_div && StepOk(heavy, rate, k) ? heavy : SlowerStep(g_div, rate, k);
+        if (d > 0) SetDiv(d, "both eyes drawn while aiming");
+    }
+    else
+    {
+        heavy = g_div;
+        if (light > 0 && light < g_div && StepOk(light, rate, k)) SetDiv(light, "one eye a frame again");
+    }
+    g_probeFrom = -1;
+    g_badWindows = 0;
+}
 static void SetDiv(int div, const char* why)
 {
     if (div == g_div) return;
@@ -1875,6 +2469,10 @@ void XrPaceGame()
 {
     LONG64 now = Qpc();
     LONG64 period = g_beatPeriod, beat = g_beatQpc;
+    /* the cadence the headset takes images on: the runtime's own period while steady (spacewarp: every second display frame;
+     * the beat follows the frames it takes), else the display's */
+    LONG64 steady = g_rawSteady;
+    if (steady > period + period / 50 && steady < 5 * period) period = steady;
     bool live = g_frameThread && XrActive() && period > 0 && beat && now - beat < 4 * period;
     double nowS = NowSeconds();
     if (!live) { g_wake = now; g_nextWake = 0; snprintf(g_paceStatus, sizeof g_paceStatus, "%.0f FPS", g_fpsNow); return; }
@@ -1885,13 +2483,23 @@ void XrPaceGame()
     LONG fresh = InterlockedExchange(&g_beatFresh, 0), repeat = InterlockedExchange(&g_beatRepeat, 0);
     g_windowFresh += fresh;
     g_windowRepeat += repeat;
-    int best = rate <= 75 ? 1 : (rate / 2 >= 44 ? 2 : 0);
-    g_paceTarget = best > 0 ? rate / best : 0;
+    /* (the fastest step allowed: every frame - or every second one while a frame generator makes the ones between; VectorXR says the
+     * longer period itself) */
+    const int k = XrFrameGenOn() && rate > 65 && strcmp(g_genLayer, "VectorXR") ? 2 : 1;
+    int best = FirstStep(rate, k);
+    if (g_div > 0 && !StepOk(g_div, rate, k)) { int d = SlowerStep(g_div, rate, k); SetDiv(d ? d : FirstStep(rate, k), "the headset's rate changed"); }
+    if (g_cfg.frameLock && g_paceArmed) HeavySteps(rate, k);
+    g_paceTarget = g_div > 0 ? rate / g_div : best > 0 ? rate / best : 0;
     /* menus (the flat screen) are no test of the faster step: none is tried there, and leaving them the tries start
      * over (0.16's lab: tries failing in the menus had put the next one 120 s away, and the mission began unlocked) */
     static bool wasCinema;
     bool cinema = g_lastCinema;
     if (wasCinema && !cinema) { g_probeBack = 5; g_probeAt = nowS + 3; }
+    {
+        static int level = -9, eyes = -9;
+        if (level != g_cfg.graphics || eyes != g_cfg.stereo) { if (level != -9) g_blindAt = g_probeAt = nowS + 3; level = g_cfg.graphics; eyes = g_cfg.stereo; }
+        if (wasCinema && !cinema) g_blindAt = nowS + 3;
+    }
     wasCinema = cinema;
     if (!g_cfg.frameLock)
     {
@@ -1903,14 +2511,29 @@ void XrPaceGame()
         /* Unlocked, the game's own rate says whether the lock can hold: tried once it has been there for a second and a
          * half, not before. (Up to 0.25 it was tried every 15 to 120 s whatever the rate: two seconds of stutter each time,
          * and up to two minutes unlocked after the game was fast enough again.) */
+        /* unlocked: the fastest step the game's own rate reaches; locked: the next faster one, tried now and then */
         static double fastSince = -1;
-        bool fast = g_fpsNow >= g_paceTarget * 0.99;
+        int to = g_div == 0 ? 0 : FasterStep(g_div, rate, k);
+        if (g_div == 0)
+            for (int d = 1; d <= 4 && !to; d++) if (StepOk(d, rate, k) && g_fpsNow >= rate / d * 0.99) to = d;
+        /* locked: a frame's own time (start to present) must fit the faster step's with room to spare - not tried blind
+         * (0.34's lab at 60 Hz: 30 a second held, 60 was tried every 5 s, held for a window, fell again: a stutter each time) */
+        bool fits = g_div > 0 && to > 0 && g_latMs > 0 && g_latMs + 2 * g_latDev < periodMs * to * 0.92;
+        /* (But at a slow step a frame's time grows to fill it - 33.8 ms at every third of 90 Hz, where the game made 51 a second
+         * unlocked: the faster step never looked as if it fitted, and the lock stayed slow for good (the 0.39 lab). So it is also
+         * tried blind where frames may have got cheaper: 3 s after another graphics level, 3D or a menu, and 20 s after a fall - once
+         * each time.) */
+        bool blind = g_div > 0 && to > 0 && g_blindAt > 0 && nowS >= g_blindAt;
+        bool fast = to > 0 && (g_div > 0 ? fits || blind : g_fpsNow >= rate / to * 0.99);
         fastSince = !fast ? -1 : fastSince < 0 ? nowS : fastSince;
         if (fast && nowS - fastSince > 1.5 && nowS >= g_probeAt)
         {
             fastSince = -1;
             g_probeFrom = g_div;
-            SetDiv(best, "fast enough again");
+            g_upAt = nowS;
+            char why[64];
+            snprintf(why, sizeof why, g_div == 0 ? "the game makes %.0f a second" : "trying %.0f a second%s", g_div == 0 ? g_fpsNow : rate / to, g_div > 0 && !fits ? " (blind)" : "");
+            SetDiv(to, why);
         }
     }
     if (nowS - g_windowAt >= 2.0)
@@ -1926,15 +2549,18 @@ void XrPaceGame()
             if ((probing && bad) || g_badWindows >= 2 || got < want * 0.5)
             {
                 g_badWindows = 0;
-                int down = probing ? g_probeFrom : (g_div == 1 && rate / 2 >= 44 ? 2 : 0);
+                int down = probing ? g_probeFrom : SlowerStep(g_div, rate, k);
                 char why[96];
                 snprintf(why, sizeof why, "%s: %.0f of %.0f frames new", probing ? "the faster step did not hold" : "the game did not keep up", got, want);
                 SetDiv(down, why);
-                if (probing) g_probeBack = fmin(g_probeBack * 2, 60);
+                /* (a faster step that fell within 30 s of being taken: the next try waits twice as long) */
+                if (probing || nowS - g_upAt < 30) g_probeBack = fmin(g_probeBack * 2, 120);
                 g_probeFrom = -1;
                 g_probeAt = nowS + g_probeBack;
+                g_blindAt = probing ? 0 : nowS + 20; /* (a try that fell waits for the next change: 90 a second, which this game never makes, cost two uneven seconds each time) */
             }
-            else if (probing && !bad) { LOG("pacing: the faster step holds (%.0f of %.0f frames new)", got, want); g_probeFrom = -1; g_probeBack = 5; }
+            else if (probing && !bad) { LOG("pacing: the faster step holds (%.0f of %.0f frames new)", got, want); g_probeFrom = -1; g_blindAt = 0; }
+            if (!bad && g_div > 0 && nowS - g_upAt > 60) g_probeBack = 5;
         }
         g_windowFresh = g_windowRepeat = 0;
         g_windowAt = nowS;
@@ -1998,7 +2624,7 @@ static void PaceStats()
     if (!g_paceFrames && g_div != 0) return;
     LOG("pacing: %s; a frame takes %.1f ms (+- %.1f) from its start to its present; it starts %.1f ms after the beat; %u of %u "
         "frames started late; %.1f ms waited per frame",
-        g_div == 0 ? "unlocked" : g_div == 1 ? "one game frame per headset frame" : "one game frame per two headset frames", g_latMs, g_latDev,
+        StepName(g_div), g_latMs, g_latDev,
         g_offsetMs, g_paceLate, g_paceFrames, g_paceFrames ? g_paceWaitMs / g_paceFrames : 0.0);
     g_paceLate = g_paceFrames = 0;
     g_paceWaitMs = 0;
@@ -2265,6 +2891,7 @@ static void OnPresent(IDXGISwapChain3* chain)
     NotePresent();
     g_chainSeen = chain;
     Render2TracePresent();
+    GpuPresent();
     if (g_snapRequest && InterlockedExchange(&g_snapRequest, 0)) TakeSnapshot(chain);
     if (InterlockedExchange(&g_retry, 0)) { StopFrameThread(); DestroyAll(); InterlockedExchange(&g_failed, 0); LOG("starting VR again"); }
     if (g_failed) return;
@@ -2423,6 +3050,12 @@ void XrPushRenderPose(const XrPosef& pose, float verticalFov, bool cinema, const
     e.fov = verticalFov;
     e.zNear = info.zNear;
     e.zFar = info.zFar;
+    e.eye = (int8_t)info.eye;
+    e.spans = info.spans;
+    memcpy(e.span, info.span, sizeof e.span);
+    e.right = info.right; e.up = info.up; e.ahead = info.ahead; e.at = info.at;
+    e.bodies = info.bodies;
+    e.hudCam = info.hudCam; e.hudPose = info.hudPose; e.hudFov = info.hudFov; e.hudEye = (int8_t)info.hudEye; e.hudLop = info.hudLop; e.hudSpan = info.hudSpan;
     e.flags = (cinema ? (uint32_t)POSE_CINEMA : 0u) | (info.marked ? (uint32_t)POSE_MARKED : 0u) | (info.both ? (uint32_t)POSE_BOTH : 0u);
     e.serial = ++g_pushSerial;
     e.base = info.base;
@@ -2517,6 +3150,8 @@ bool XrSample(InputState* out)
         XrTime when = base + PredictAhead();
         out->predBase = base;
         ok = LocateIn(g_view, when, &out->head);
+        XrPosef floor;
+        if (ok && g_floor && LocateIn(g_floor, when, &floor)) { out->floorKnown = true; out->floorY = floor.position.y; }
         if (ok)
         {
             XrViewLocateInfo li = {XR_TYPE_VIEW_LOCATE_INFO};
@@ -2530,6 +3165,18 @@ bool XrSample(InputState* out)
                 (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
             {
                 for (int e = 0; e < 2; e++) { out->eye[e] = views[e].pose; out->eyeFov[e] = views[e].fov; }
+                if (!g_viewsKnown)
+                {
+                    Q back = QConj(ToQ(out->head.orientation));
+                    float turned[2];
+                    for (int e = 0; e < 2; e++) { Q t = QMul(back, ToQ(views[e].pose.orientation)); turned[e] = 2 * asinf(Clampf(sqrtf(t.x * t.x + t.y * t.y + t.z * t.z), 0, 1)) / kDeg; }
+                    LOG("OpenXR: the left eye's view %.1f .. %.1f deg across, %.1f .. %.1f up and down, turned %.1f deg; the right one's %.1f .. %.1f, %.1f .. %.1f, turned %.1f; %.1f mm apart",
+                        (double)(views[0].fov.angleLeft / kDeg), (double)(views[0].fov.angleRight / kDeg), (double)(views[0].fov.angleDown / kDeg), (double)(views[0].fov.angleUp / kDeg), (double)turned[0],
+                        (double)(views[1].fov.angleLeft / kDeg), (double)(views[1].fov.angleRight / kDeg), (double)(views[1].fov.angleDown / kDeg), (double)(views[1].fov.angleUp / kDeg), (double)turned[1],
+                        (double)(Len(ToV(views[1].pose.position) - ToV(views[0].pose.position)) * 1000));
+                }
+                for (int e = 0; e < 2; e++) g_viewSpan[e] = {tanf(-views[e].fov.angleLeft), tanf(views[e].fov.angleRight), tanf(-views[e].fov.angleDown), tanf(views[e].fov.angleUp)};
+                InterlockedExchange(&g_viewsKnown, 1);
                 out->eyesValid = true;
                 float ipd = Len(ToV(views[1].pose.position) - ToV(views[0].pose.position));
                 if (ipd > 0.045f && ipd < 0.085f) InterlockedExchange(&g_eyeHalfMicrons, (LONG)(ipd * 0.5f * 1e6f));
@@ -2563,6 +3210,7 @@ bool XrSample(InputState* out)
 
 void XrHaptic(int hand, float amplitude, float seconds)
 {
+    hand = ArmOf(hand); /* (the controller in that hand) */
     if (!XrActive() || !g_actionsAttached) return;
     AcquireSRWLockShared(&g_xrLock);
     if (g_session)
@@ -2621,6 +3269,105 @@ static HRESULT STDMETHODCALLTYPE Present1Detour(IDXGISwapChain3* chain, UINT int
     if (outer) AfterPresent();
     t_depth--;
     return hr;
+}
+
+/* ---- when an overlay takes the game's Present over ----
+ * Two testers' games ran flat, the mod's Present never called: RivaTuner Statistics Server (RTSSHooks64.dll) hooked the game's
+ * Present1 after HellForge, over its hooks, and calls on to the game's own code past them (HellForge's editor saw it, "another
+ * overlay hooked its code over the editor's", and put itself in front again; the mod did not). So: the game thread running
+ * 5 s with no frame through the mod, the mod follows the jump that now starts Present / Present1 - into an overlay's own
+ * code - and hooks there too (HellForge chains it behind whoever is there; t_depth keeps one frame from counting twice).
+ * Still nothing: the monitor names the overlays it found. */
+static PresentFn g_presentB;
+static Present1Fn g_present1B;
+static uintptr_t g_presentAt, g_present1At;
+static HRESULT STDMETHODCALLTYPE PresentDetourB(IDXGISwapChain3* chain, UINT interval, UINT flags)
+{
+    bool outer = t_depth++ == 0 && !(flags & DXGI_PRESENT_TEST);
+    if (outer) { OnPresent(chain); EyesPresented(); }
+    HRESULT hr = g_presentB(chain, interval, flags);
+    if (outer) AfterPresent();
+    t_depth--;
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE Present1DetourB(IDXGISwapChain3* chain, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* params)
+{
+    bool outer = t_depth++ == 0 && !(flags & DXGI_PRESENT_TEST);
+    if (outer) { OnPresent(chain); EyesPresented(); }
+    HRESULT hr = g_present1B(chain, interval, flags, params);
+    if (outer) AfterPresent();
+    t_depth--;
+    return hr;
+}
+/* where the code at a function's start jumps (0: no jump there) */
+static uintptr_t JumpTarget(uintptr_t at)
+{
+    uint8_t b[16] = {};
+    if (!at || g_hf->read(at, b, sizeof b)) return 0;
+    if (b[0] == 0xE9) { int32_t rel; memcpy(&rel, b + 1, 4); return at + 5 + (intptr_t)rel; }
+    if (b[0] == 0xFF && b[1] == 0x25) { int32_t rel; memcpy(&rel, b + 2, 4); uintptr_t slot = at + 6 + (intptr_t)rel, to = 0; return g_hf->read(slot, &to, 8) ? 0 : to; }
+    if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) { uintptr_t to; memcpy(&to, b + 2, 8); return to; }
+    return 0;
+}
+static const char* const kOverlays[][2] = {
+    {"RTSSHooks64.dll", "RivaTuner Statistics Server (MSI Afterburner)"}, {"DiscordHook64.dll", "Discord's overlay"},
+    {"graphics-hook64.dll", "OBS (game capture)"}, {"SpecialK64.dll", "Special K"}, {"ReShade64.dll", "ReShade"},
+    {"OverlayHook64.dll", "an overlay (OverlayHook64)"}, {"gameoverlayrenderer64.dll", "Steam's overlay"}, {"nvspcap64.dll", "NVIDIA's overlay"},
+};
+/* the overlays loaded in the game (the first ones named first: the likely culprits) */
+static void OverlaysLoaded(char* out, size_t n)
+{
+    out[0] = 0;
+    size_t k = 0;
+    for (auto& o : kOverlays)
+        if (GetModuleHandleA(o[0]) && k + strlen(o[1]) + 3 < n) k += (size_t)snprintf(out + k, n - k, "%s%s", k ? ", " : "", o[1]);
+}
+static bool Follow(uintptr_t at, void* detour, void** original, const char* name)
+{
+    uintptr_t to = JumpTarget(at);
+    if (!to) { LOG("frames: %s starts with no jump: nothing to follow", name); return false; }
+    MEMORY_BASIC_INFORMATION mbi = {};
+    HMODULE module = NULL;
+    char file[MAX_PATH] = "";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)to, &module) && module)
+        GetModuleFileNameA(module, file, sizeof file);
+    VirtualQuery((void*)to, &mbi, sizeof mbi);
+    const char* base = strrchr(file, '\\') ? strrchr(file, '\\') + 1 : file;
+    bool overlay = false;
+    for (auto& o : kOverlays) overlay |= _stricmp(base, o[0]) == 0;
+    /* an overlay's own code, or a block it made for its jump (HellForge's own hooks jump into a block of theirs, not to its start) */
+    bool ok = overlay || (!module && mbi.Type == MEM_PRIVATE && (uintptr_t)mbi.AllocationBase == to);
+    LOG("frames: %s jumps to %p (%s): %s", name, (void*)to, *base ? base : "memory no module owns", ok ? "followed" : "not followed (not an overlay's)");
+    if (!ok) return false;
+    if (g_hf->hook_ex(g_mod, to, detour, original, -10)) { LOG("frames: hooking %s's new start failed", name); return false; }
+    return true;
+}
+void XrPresentWatch(double now)
+{
+    static double since = -1, followedAt = -1;
+    static bool told;
+    if (g_lastPresentQpc && QpcMs(Qpc() - g_lastPresentQpc) < 3000) { since = -1; if (g_noFrames) { InterlockedExchange(&g_noFrames, 0); LOG("frames: the game's frames reach the mod now"); } return; }
+    if (!g_presentAt || LabActive()) return;
+    if (since < 0) { since = now; return; }
+    if (now - since < 5) return;
+    if (followedAt < 0)
+    {
+        followedAt = now;
+        char who[160];
+        OverlaysLoaded(who, sizeof who);
+        LOG("frames: the game runs, but none of its frames reached the mod in 5 s - an overlay over the game's Present? Loaded: %s", *who ? who : "none known");
+        bool a = Follow(g_presentAt, (void*)PresentDetourB, (void**)&g_presentB, "Present");
+        bool b = Follow(g_present1At, (void*)Present1DetourB, (void**)&g_present1B, "Present1");
+        if (!a && !b) followedAt = now - 10; /* (nothing to wait for) */
+        return;
+    }
+    if (now - followedAt < 4 || told) return;
+    told = true;
+    char who[160];
+    OverlaysLoaded(who, sizeof who);
+    snprintf(g_noFramesWho, sizeof g_noFramesWho, "In the game: %s.", *who ? who : "no overlay the mod knows");
+    InterlockedExchange(&g_noFrames, 1);
+    LOG("frames: still none: the monitor names the overlays (%s)", g_noFramesWho);
 }
 
 static bool ProbeSwapChain(void** present, void** present1)
@@ -2686,6 +3433,8 @@ bool XrInstallHooks(HfMod* mod)
     if (g_hf->hook_ex(mod, (uintptr_t)present, (void*)PresentDetour, (void**)&g_present, -10) ||
         g_hf->hook_ex(mod, (uintptr_t)present1, (void*)Present1Detour, (void**)&g_present1, -10))
     { LOG("VR off: could not hook Present"); return false; }
+    g_presentAt = (uintptr_t)present;
+    g_present1At = (uintptr_t)present1;
     LOG("hooked Present and Present1; VR starts with the first frame");
     return true;
 }

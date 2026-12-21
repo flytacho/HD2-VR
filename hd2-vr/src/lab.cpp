@@ -15,6 +15,8 @@
  *   presskey u|r|d|l / slidekey <ab> the pointer pushes that stratagem key / pushes a and, still down, slides on to b
  *   terminal 0|1 / sense 0|1        interaction mode by hand / its watch (Y twice) outside missions too
  *   view <name>                      what each eye would see, the quads in it: <name>-left.bmp, -right.bmp
+ *   aimeyes <0..3>                   fast 3D while aiming: by turns, the aiming eye 2 of 3, every frame, both eyes
+ *   steady <n>                       spots of the next n pictures one after the other: steady.bin (flicker)
  *   hud 0|1|2 / pictures <name>      where the HUD is / the pictures F12 takes
  *   unhurt 0|1                       no damage to the Helldiver
  *   gotoent <resource> [metres]      walks to the newest entity of that resource / entities: the nearest of those spawned, to the log
@@ -27,6 +29,7 @@
  *   vitals                           the Helldiver's health and the mission's time left, to the log
  *   swing [ms]                       the left hand swings forward and up at 4 m/s, then its buttons let go (a throw)
  *   look <deg> / fakehead <deg> <hz> the head pitched down / turning from side to side
+ *   headat <x> <y> <z>               the head moved (metres: x right, y up, -z ahead)
  *   key <name> / hold <name> <ms>    a key tapped / held in the game
  *   where / state / menu / strat     positions, the game's state, the menu presenter, the stratagem loadout
  *   gen                              the level generator's lists (map research): to the log and gen-*.bin
@@ -43,6 +46,7 @@
 static bool g_labFile;
 static int g_labPose = 1;
 static float g_labLook;   /* degrees the made-up head looks down */
+static V3 g_labHeadAt;    /* the made-up head moved from its place (metres: x right, y up, -z ahead) */
 static double g_nextPoll;
 static wchar_t g_labDir[MAX_PATH];
 
@@ -55,7 +59,7 @@ struct LabButtons
     float trigger = 0, grip = 0, sx = 0, sy = 0;
     bool a = false, b = false, click = false, menu = false;
     double triggerUntil = 0, gripUntil = 0, aUntil = 0, bUntil = 0, clickUntil = 0, menuUntil = 0, stickUntil = 0;
-    double aAgainAt = -1, bAgainAt = -1; /* tap2: the second press, 0.1 s from then */
+    double aAgainAt = -1, bAgainAt = -1, pullAgainAt = -1; /* tap2: the second press, 0.1 s from then */
 };
 static bool Again(double at) { double now = NowSeconds(); return at >= 0 && now >= at && now < at + 0.1; }
 static LabHand g_labHand[2];
@@ -64,6 +68,8 @@ static LabButtons g_labBtn[2];
 static int g_labPress = -1, g_labSlideTo = -1; /* the stratagem key pushed; the key it slides on to (-1 none) */
 static double g_labPressAt;
 /* swing: the left hand moves forward and up at 4 m/s, then its buttons let go (a throw) */
+static double g_chopFrom;       /* the right hand: drawn up in half a second, struck down in g_chopS, back */
+static float g_chopS = 0.25f;
 static double g_swingFrom, g_swingUntil;
 static V3 g_swingOffset;
 
@@ -234,6 +240,12 @@ static void UnhurtDetour(void* health, uint32_t target, uint32_t kind, uint32_t 
     g_applyDamage(health, target, kind, element, dealer, owner, creditor, amount, s9, s10, position, s12, s13, s14, s15, s16, s17, s18, s19);
 }
 
+static HfFn_PerceptionUpdate g_sense;
+static HfFn_EnemyDirectorTick g_director;
+static bool g_calm;
+static void CalmSense(void* p, float dt) { if (!g_calm) g_sense(p, dt); }
+static void CalmDirector(void* h, float dt) { if (!g_calm) g_director(h, dt); }
+
 void LabInit()
 {
     wchar_t ini[MAX_PATH];
@@ -248,7 +260,9 @@ void LabInit()
     CreateDirectoryW(g_labDir, NULL);
     g_labPose = (int)GetPrivateProfileIntW(L"lab", L"pose", 1, ini);
     XrFakeSetRate((int)GetPrivateProfileIntW(L"lab", L"fake_xr_hz", 90, ini));
+    XrFakeChainLimit((int)GetPrivateProfileIntW(L"lab", L"fake_swapchains", 16, ini));
     XrFakeHeadset(GetPrivateProfileIntW(L"lab", L"headset", 1, ini) != 0);
+    if (GetPrivateProfileIntW(L"lab", L"fake_meta", 0, ini)) XrFakeMeta(true);
     if (GetPrivateProfileIntW(L"lab", L"d3d_debug", 0, ini)) DebugLayer();
     g_hf->subscribe(g_mod, HF_ON_SPAWN, Spawned, NULL, 0);
     LOG("lab: trace hooks: %d %d %d", hf_hook_UnitSetUnitVisibility(g_mod, TraceUnit, &g_unitVisible, 0), hf_hook_UnitSetVisibilityGroup(g_mod, TraceGroup, &g_groupVisible, 0),
@@ -358,6 +372,7 @@ static void LabUpscalers()
 
 
 static void LabCommand(const char* line);
+static bool g_labEven;  /* the stand-in's eyes see as far to each side */
 static struct { double at; char line[256]; } g_later[16];
 void LabPoll()
 {
@@ -405,8 +420,47 @@ static void LabCommand(const char* line)
         StereoRequestSnap(p);
     }
     else if (!strcmp(cmd, "stereo")) { g_cfg.stereo = atoi(arg); LOG("lab: stereo %d", g_cfg.stereo); }
+    else if (!strcmp(cmd, "lopkeep")) GameLopKeep(atoi(arg) != 0);
+    else if (!strcmp(cmd, "cloudown")) EyesLabClouds(atoi(arg) != 0);
+    else if (!strcmp(cmd, "calm"))
+    {
+        /* (measurements need a scene that stands still: enemies sense nothing, no patrols come) */
+        static bool hooked;
+        if (!hooked) hooked = !hf_hook_PerceptionUpdate(g_mod, CalmSense, &g_sense, 0) && !hf_hook_EnemyDirectorTick(g_mod, CalmDirector, &g_director, 0);
+        g_calm = atoi(arg) != 0;
+        LOG("lab: the enemies sense nothing: %s", !hooked ? "NOT hooked" : g_calm ? "on" : "off");
+    }
+    else if (!strcmp(cmd, "midold")) XrMidOld(atoi(arg) != 0);
+    else if (!strcmp(cmd, "trim")) { g_cfg.trimViews = atoi(arg); LOG("lab: each eye's own reach %d", g_cfg.trimViews); }
+    else if (!strcmp(cmd, "fovea")) { g_cfg.foveation = atoi(arg); LOG("lab: foveation %d", g_cfg.foveation); }
+    else if (!strcmp(cmd, "foveaall")) RateLab(atoi(arg));
+    else if (!strcmp(cmd, "gen")) { g_cfg.frameGen = atoi(arg); LOG("lab: each picture sent once: %d", XrFrameGenOn()); }
+    else if (!strcmp(cmd, "crop")) XrLabCrop(atoi(arg) != 0);
+    else if (!strcmp(cmd, "fakemeta")) XrFakeMeta(atoi(arg) != 0);
+    else if (!strcmp(cmd, "fakefov")) { g_labEven = atoi(arg) == 0; LOG("lab: the stand-in's view: %s", g_labEven ? "even" : "a Quest 3's"); }
+    else if (!strcmp(cmd, "viewreach")) XrFakeReach((float)atof(arg));
+    else if (!strcmp(cmd, "turns")) { int w = 0; float v = 0; sscanf(arg, "%d %f", &w, &v); StereoTurnTune(w, v); }
+    else if (!strcmp(cmd, "aimeyes")) GameAimPolicy(atoi(arg));
+    else if (!strcmp(cmd, "shader")) { wchar_t p[MAX_PATH]; swprintf(p, MAX_PATH, L"%ls\\turn.hlsl", g_labDir); StereoLabShader(p); }
+    else if (!strcmp(cmd, "truth")) { g_labTruth = atoi(arg) != 0; LOG("lab: the left eye shows %s", g_labTruth ? "fast 3D's idea of the right one" : "its own picture"); }
+    else if (!strcmp(cmd, "bodies")) StereoLabBodies(atoi(arg) != 0);
+    else if (!strcmp(cmd, "taken")) { extern double g_labTakenUntil; g_labTakenUntil = NowSeconds() + atof(arg); LOG("lab: his hands taken for %s s", arg); }
+    else if (!strcmp(cmd, "gunmirror")) g_cfg.gunMirror = atoi(arg) != 0;
+    else if (!strcmp(cmd, "padat")) { sscanf(arg, "%f %f %f %f", &g_padAt[0], &g_padAt[1], &g_padAt[2], &g_padAt[3]); LOG("lab: the arm pad %.3f from the elbow, %.3f out, %.0f deg about, %.3f aside", (double)g_padAt[0], (double)g_padAt[1], (double)g_padAt[2], (double)g_padAt[3]); }
+    else if (!strcmp(cmd, "gputime")) GpuTime(atoi(arg));
+    else if (!strcmp(cmd, "floor")) XrFakeFloor((float)atof(arg));
+    else if (!strcmp(cmd, "switches")) SwitchesLog();
+    else if (!strcmp(cmd, "eachdlss")) EyesLabOwn(atoi(arg) != 0);
+    else if (!strcmp(cmd, "motion")) { char p[MAX_PATH]; snprintf(p, sizeof p, "%ls\\motion.bin", g_labDir); StereoMotionDump(p); }
+    else if (!strcmp(cmd, "forward")) { g_cfg.eyeForward = (float)atof(arg); LOG("lab: the eyes %.2f m ahead", (double)g_cfg.eyeForward); }
+    else if (!strcmp(cmd, "option")) { int o = 0, v = 0; sscanf(arg, "%d %d", &o, &v); if (o >= 0 && o < OPT_COUNT) OptionSet(o, v); }
     else if (!strcmp(cmd, "stereoorder")) StereoOrderTest(arg[0] ? atoi(arg) : 8);
     else if (!strcmp(cmd, "luado")) Render2Lua(arg);
+    else if (!strcmp(cmd, "fx")) GraphicsLabFx(arg);
+    else if (!strcmp(cmd, "fsrtwin")) StereoLabFsrTwin(atoi(arg));
+    else if (!strcmp(cmd, "netloop")) { float s = 0, t = 0; sscanf(arg, "%f %f", &s, &t); NetBodyLabLoop(s, t); }
+    else if (!strcmp(cmd, "netdump")) NetBodyLabDump();
+    else if (!strcmp(cmd, "carried") || !strcmp(cmd, "luaid") || !strcmp(cmd, "piece")) CarryLab(cmd, arg);
     else if (!strcmp(cmd, "graphics")) OptionNext(OPT_GRAPHICS, "lab");
     else if (!strcmp(cmd, "hud")) { g_cfg.hud = atoi(arg); LOG("lab: hud %d", g_cfg.hud); }
     else if (!strcmp(cmd, "view"))
@@ -415,6 +469,7 @@ static void LabCommand(const char* line)
         snprintf(p, sizeof p, "%ls\\%s", g_labDir, arg[0] ? arg : "view");
         XrFakeView(p);
     }
+    else if (!strcmp(cmd, "steady")) XrFakeSteady(atoi(arg));
     else if (!strcmp(cmd, "pictures")) Pictures(arg[0] ? arg : "lab");
     else if (!strcmp(cmd, "walk")) { int d = 0, s = 1; sscanf(arg, "%d %d", &d, &s); g_cfg.walkDirection = d; g_cfg.walkStick = s; LOG("lab: walk_direction %d, walk_stick %d", d, s); }
     else if (!strcmp(cmd, "swinggun")) { g_gunAmp = 0; g_gunHz = 0.5f; sscanf(arg, "%f %f", &g_gunAmp, &g_gunHz); LOG("lab: the gun swings +-%.0f deg at %.2f Hz", (double)g_gunAmp, (double)g_gunHz); }
@@ -457,8 +512,24 @@ static void LabCommand(const char* line)
     else if (!strcmp(cmd, "dump") && sscanf(arg, "%llx %llx", &a, &b) == 2) Dump(g_hf->module_base("helldivers2.exe", NULL), (uintptr_t)a, (size_t)b, "code");
     else if (!strcmp(cmd, "dumpgame") && sscanf(arg, "%llx %llx", &a, &b) == 2) Dump(g_hf->module_base("game.dll", NULL), (uintptr_t)a, (size_t)b, "game");
     else if (!strcmp(cmd, "dumpptr") && sscanf(arg, "%llx %llx", &a, &b) == 2) Dump(0, (uintptr_t)a, (size_t)b, "mem");
-    else if (!strcmp(cmd, "gen")) LabGeneration();
+    else if (!strcmp(cmd, "mapgen")) LabGeneration();
     else if (!strcmp(cmd, "look")) { g_labLook = (float)atof(arg); LOG("lab: head pitched %.0f deg down", (double)g_labLook); }
+    else if (!strcmp(cmd, "probe")) { extern volatile LONG g_probeLogs; InterlockedExchange(&g_probeLogs, arg[0] ? atoi(arg) : 5); }
+    else if (!strcmp(cmd, "scenes")) { g_cfg.scenes360 = atoi(arg); LOG("lab: scenes around you %d", g_cfg.scenes360); }
+    else if (!strcmp(cmd, "unitsnear")) LabUnitsNear(arg[0] ? (float)atof(arg) : 4.0f);
+    else if (!strcmp(cmd, "turn")) LabTurn((float)atof(arg));
+    else if (!strcmp(cmd, "sheet")) { float a = 0.72f, b = 0.38f, w = 1.0f; sscanf(arg, "%f %f %f", &a, &b, &w); LabSheet(a, b, w); }
+    else if (!strcmp(cmd, "cursorabs"))
+    {
+        int x = 0, y = 0;
+        sscanf(arg, "%d %d", &x, &y);
+        LabCursorTo(x, y);
+        POINT p = {};
+        GetCursorPos(&p);
+        ScreenToClient(XrGameWindow(), &p);
+        LOG("lab: the real cursor asked to %d %d of the game's window: it is at %ld %ld", x, y, p.x, p.y);
+    }
+    else if (!strcmp(cmd, "headat")) { float x = 0, y = 0, z = 0; sscanf(arg, "%f %f %f", &x, &y, &z); g_labHeadAt = {x, y, z}; LOG("lab: the head moved to %.2f %.2f %.2f", (double)x, (double)y, (double)z); }
     else if (!strcmp(cmd, "person")) { g_cfg.firstPerson = atoi(arg) == 1; LOG("lab: %s person", g_cfg.firstPerson ? "first" : "third"); }
     else if (!strcmp(cmd, "hide")) { g_cfg.hideHead = atoi(arg); LOG("lab: hide head %d", g_cfg.hideHead); }
     else if (!strcmp(cmd, "hold") || !strcmp(cmd, "key"))
@@ -547,11 +618,15 @@ static void LabCommand(const char* line)
         sscanf(arg, " %c %7s", &side, what);
         LabButtons& bt = g_labBtn[side == 'r' ? 1 : 0];
         double now = NowSeconds();
-        if (!strcmp(what, "a")) { bt.a = true; bt.aUntil = now + 0.1; bt.aAgainAt = now + 0.25; }
+        if (!strcmp(what, "pull")) { bt.trigger = 1; bt.triggerUntil = now + 0.09; bt.pullAgainAt = now + 0.22; }
+        else if (!strcmp(what, "a")) { bt.a = true; bt.aUntil = now + 0.1; bt.aAgainAt = now + 0.25; }
         else if (!strcmp(what, "b")) { bt.b = true; bt.bUntil = now + 0.1; bt.bAgainAt = now + 0.25; }
         LOG("lab: %s %s tapped twice, 0.25 s apart", side == 'r' ? "right" : "left", what);
     }
     else if (!strcmp(cmd, "swing")) { g_swingFrom = NowSeconds(); g_swingUntil = g_swingFrom + (arg[0] ? atof(arg) : 150) / 1000.0; g_swingOffset = {0, 0, 0}; LOG("lab: the left hand swings"); }
+    else if (!strcmp(cmd, "chop")) { g_chopS = arg[0] ? (float)atof(arg) / 1000 : 0.25f; g_chopFrom = NowSeconds(); LOG("lab: the right hand drawn up and struck down"); }
+    else if (!strcmp(cmd, "melee")) { g_labMelee = atoi(arg) != 0; LOG("lab: guns held %s", g_labMelee ? "as melee weapons" : "as guns"); }
+    else if (!strcmp(cmd, "meleetilt")) { g_cfg.meleeTilt = (float)atof(arg); LOG("lab: melee angle %.0f", (double)g_cfg.meleeTilt); }
     else if (!strcmp(cmd, "presskey"))
     {
         const char* keys = "urdl";
@@ -735,6 +810,20 @@ static void LabCommand(const char* line)
         sscanf(arg, "%f %f %f", &v[0], &v[1], &v[2]);
         LOG("lab: push: %d", g_hf->add_velocity(g_mod, v));
     }
+    else if (!strcmp(cmd, "boom"))
+    {
+        /* boom <type> <m ahead> <m right> <m up>: an explosion out there */
+        unsigned type = 0;
+        float a = 60, r = 0, u = 2;
+        sscanf(arg, "%u %f %f %f", &type, &a, &r, &u);
+        V3 me;
+        M3 rot;
+        if (!g_avatar.unit || !BodyNodeWorld(0, &me, &rot)) return;
+        V3 p = me + rot.r[1] * a + rot.r[0] * r;
+        float at[3] = {p.x, p.y, p.z + u};
+        int got = g_hf->spawn_explosion ? g_hf->spawn_explosion(g_mod, type, at) : -1;
+        LOG("lab: explosion %u at %.1f %.1f %.1f: %d", type, (double)at[0], (double)at[1], (double)at[2], got);
+    }
     else if (!strcmp(cmd, "spawn"))
     {
         unsigned long long res = 0;
@@ -916,13 +1005,14 @@ bool LabInput(InputState* out)
     out->valid = true;
     Q look = QAxisAngle({1, 0, 0}, -g_labLook * kDeg); /* about +X: negative pitches the view down */
     out->head.orientation = {look.x, look.y, look.z, look.w};
-    out->head.position = {0, 0, 0};
+    out->head.position = {g_labHeadAt.x, g_labHeadAt.y, g_labHeadAt.z};
     out->eyesValid = true;
     for (int e = 0; e < 2; e++)
     {
         out->eye[e] = out->head;
-        out->eye[e].position.x = e ? 0.032f : -0.032f;
-        out->eyeFov[e] = {-0.85f, 0.85f, 0.8f, -0.8f};
+        out->eye[e].position.x = g_labHeadAt.x + (e ? 0.032f : -0.032f);
+        /* (a Quest 3's: 54 degrees outwards, 40 inwards, 44 up, 55 down - or, "fakefov 0", a symmetric one, as up to 0.38) */
+        out->eyeFov[e] = g_labEven ? XrFovf{-0.85f, 0.85f, 0.8f, -0.8f} : XrFovf{(e ? -40 : -54) * kDeg, (e ? 54 : 40) * kDeg, 44 * kDeg, -55 * kDeg};
     }
     V3 right = {0.22f, -0.28f, -0.42f}, left = {-0.18f, -0.30f, -0.40f};
     Q rq = QAxisAngle({1, 0, 0}, 0.0f), lq = rq;
@@ -948,11 +1038,22 @@ bool LabInput(InputState* out)
         V3 p = h ? right : left;
         Q q = h ? rq : lq;
         if (g_labHand[h].set) { p = g_labHand[h].p; q = g_labHand[h].q; }
+        if (h == 1 && g_chopFrom > 0)
+        {
+            struct At { V3 p; float pitch; };
+            const At rest = {p, 0}, up = {{0.26f, 0.15f, -0.12f}, 50}, down = {{0.18f, -0.38f, -0.50f}, -70};
+            float s = (float)(t - g_chopFrom);
+            const At &a = s < 0.5f ? rest : s < 0.5f + g_chopS ? up : down, &b = s < 0.5f ? up : s < 0.5f + g_chopS ? down : rest;
+            float k = Clampf(s < 0.5f ? s / 0.5f : s < 0.5f + g_chopS ? (s - 0.5f) / g_chopS : (s - 0.5f - g_chopS) / 0.6f, 0, 1);
+            p = Lerp(a.p, b.p, k);
+            q = QAxisAngle({1, 0, 0}, (a.pitch + (b.pitch - a.pitch) * k) * kDeg);
+            if (s > 1.1f + g_chopS) g_chopFrom = 0;
+        }
         if (h == 1 && g_gunAmp > 0) q = QMul(QAxisAngle({0, 1, 0}, g_gunAmp * kDeg * (float)sin(2 * 3.14159265 * g_gunHz * NowSeconds())), q);
         hs.grip = {{q.x, q.y, q.z, q.w}, {p.x, p.y, p.z}};
         hs.aim = hs.grip;
         const LabButtons& bt = g_labBtn[h];
-        hs.trigger = Timed(bt.trigger, bt.triggerUntil);
+        hs.trigger = Again(bt.pullAgainAt) ? 1 : Timed(bt.trigger, bt.triggerUntil);
         hs.squeeze = Timed(bt.grip, bt.gripUntil);
         hs.button1 = (bt.a && NowSeconds() < bt.aUntil) || Again(bt.aAgainAt);
         hs.button2 = (bt.b && NowSeconds() < bt.bUntil) || Again(bt.bAgainAt);

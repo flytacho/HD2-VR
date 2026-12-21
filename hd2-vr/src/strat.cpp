@@ -50,6 +50,13 @@ static const Called* CalledOf(uint32_t type)
         if (g_called[i].type == type) return &g_called[i];
     return NULL;
 }
+/* a code's cooldown left (s, 0 none) and uses left (-1: no limit) */
+static void Left(const Strat& s, double now, double* left, int* uses)
+{
+    const Called* called = CalledOf(s.type);
+    *left = called && s.cooldown > 0 ? s.cooldown - (now - called->at) : 0;
+    *uses = s.uses < 0 ? -1 : s.uses - (called ? called->count : 0);
+}
 
 static const char* NameOf(uint32_t type)
 {
@@ -313,20 +320,28 @@ static int Matches(const Strat& s)
 static void DrawKeypad()
 {
     Canvas c = {g_keypadPx, KP, KP};
-    Clear(c, RGBA(0, 0, 0, 0));
     const uint32_t yellow = RGBA(255, 228, 0, 255);
     /* the keys that continue a code still possible: they glow (from the second arrow on) */
     bool hint[4] = {false, false, false, false};
     if (g_cfg.arrowHints && g_inputCount > 0 && !g_ready && NowSeconds() >= g_wrongUntil)
         for (int i = 0; i < g_listCount; i++)
             if (Matches(g_list[i]) == 1) hint[g_list[i].dirs[g_inputCount]] = true;
-    /* a faint round base under the keys: the projector they stand on */
-    for (int y = 0; y < KP; y++)
-        for (int x = 0; x < KP; x++)
-        {
-            float dx = (x - KP * 0.5f) / (KP * 0.5f), dy = (y - KP * 0.5f) / (KP * 0.5f), d = sqrtf(dx * dx + dy * dy);
-            if (d < 0.98f) Put(c, x, y, RGBA(20, 40, 52, (int)(90 * (1 - d * d))));
-        }
+    /* a faint round base under the keys: the projector they stand on (made once) */
+    static uint32_t base[KP * KP];
+    static bool made;
+    if (!made)
+    {
+        Canvas b = {base, KP, KP};
+        Clear(b, RGBA(0, 0, 0, 0));
+        for (int y = 0; y < KP; y++)
+            for (int x = 0; x < KP; x++)
+            {
+                float dx = (x - KP * 0.5f) / (KP * 0.5f), dy = (y - KP * 0.5f) / (KP * 0.5f), d = sqrtf(dx * dx + dy * dy);
+                if (d < 0.98f) Put(b, x, y, RGBA(20, 40, 52, (int)(90 * (1 - d * d))));
+            }
+        made = true;
+    }
+    memcpy(g_keypadPx, base, sizeof base);
     for (int k = 0; k < 4; k++)
     {
         int cx = (int)((kKeys[k].u + 0.5f) * KP), cy = (int)((0.5f - kKeys[k].v) * KP), half = (int)(kKeys[k].hu * KP);
@@ -395,9 +410,9 @@ static void DrawHologram()
         snprintf(name, sizeof name, "%s", s.name);
         for (size_t n = strlen(name); n > 1 && TextWidth(name, big) > 252; ) name[--n] = 0;
         /* cooling down: the time left in place of its code; used up: so; limited uses: how many are left, at the right */
-        const Called* called = CalledOf(s.type);
-        double left = called && s.cooldown > 0 ? s.cooldown - (NowSeconds() - called->at) : 0;
-        int usesLeft = s.uses < 0 ? -1 : s.uses - (called ? called->count : 0);
+        double left;
+        int usesLeft;
+        Left(s, NowSeconds(), &left, &usesLeft);
         if (usesLeft == 0 || left > 0.5) col = dim;
         ShadowText(c, 8, y + 4, name, big, col);
         if (usesLeft == 0) ShadowText(c, 264, y + (big == 3 ? 6 : 4), "USED UP", 2, RGBA(255, 120, 90, 200));
@@ -421,6 +436,49 @@ static void DrawHologram()
         }
     }
     if (g_listCount == 0) ShadowText(c, 12, 70, "CODES NOT READ YET", 2, dim);
+}
+
+/* What each picture shows, as a number: it is drawn again only when that changes - 0.36.1 drew both 30 times a second while
+ * the menu was open, about 2 ms of the game thread's frame (a user's log). The finger's dot moves the keypad's in 1.5 px steps. */
+static uint64_t Fnv(uint64_t h, int64_t v)
+{
+    for (int i = 0; i < 8; i++, v >>= 8) h = (h ^ (uint8_t)v) * 1099511628211ull;
+    return h;
+}
+static uint64_t Common(double now)
+{
+    uint64_t h = Fnv(1469598103934665603ull, g_ready + 2 * (now < g_wrongUntil) + 4 * g_cfg.arrowHints);
+    h = Fnv(h, g_inputCount);
+    for (int i = 0; i < g_inputCount; i++) h = Fnv(h, g_input[i]);
+    for (int i = 0; i < g_listCount; i++) h = Fnv(h, g_list[i].type);
+    return Fnv(h, g_listCount);
+}
+static uint64_t KeypadLook(double now)
+{
+    uint64_t h = Fnv(Common(now), now < g_litUntil ? g_lit : -1);
+    h = Fnv(h, g_press.hover);
+    if (g_press.nearKeys && g_press.z < 0.08f && fabsf(g_press.u) < 0.6f && fabsf(g_press.v) < 0.6f)
+        h = Fnv(Fnv(Fnv(h, lroundf(g_press.u * 256)), lroundf(g_press.v * 256)), lroundf(g_press.z * 1000));
+    return h;
+}
+static uint64_t HoloLook(double now)
+{
+    uint64_t h = Fnv(Common(now), HandsFull());
+    for (int i = 0; i < g_listCount; i++)
+    {
+        double left;
+        int uses;
+        Left(g_list[i], now, &left, &uses);
+        h = Fnv(Fnv(h, left > 0.5 ? (int64_t)left : -1), uses);
+    }
+    return h;
+}
+static uint64_t g_keypadShown, g_holoShown; /* (0: draw it) */
+static void DrawChanged(double now, bool holo)
+{
+    uint64_t k = KeypadLook(now), h = holo ? HoloLook(now) : 0;
+    if (k != g_keypadShown) { DrawKeypad(); XrSetOverlayImage(OVL_KEYPAD, g_keypadPx); g_keypadShown = k; }
+    if (holo && h != g_holoShown) { DrawHologram(); XrSetOverlayImage(OVL_HOLOGRAM, g_holoPx); g_holoShown = h; }
 }
 
 /* An arrow pressed. 0.8 took the game's held item changing for "the code is complete" - but the game swaps the
@@ -482,6 +540,7 @@ static void Open()
     g_stickArmed = false;              /* nor a stick already pushed */
     InputHold(g_cfg.keyStratagem, true);
     g_nextKeyAt = g_openedAt + 0.12; /* the game's menu opens first */
+    g_keypadShown = g_holoShown = 0;
     XrHaptic(0, 0.35f, 0.04f);
     if (NowSeconds() >= g_nextLoad || g_listCount == 0) { LoadList(true); g_nextLoad = NowSeconds() + 20; }
 }
@@ -616,10 +675,7 @@ void StratTick(const StratInput& live)
     }
     if (now >= g_nextDraw)
     {
-        DrawKeypad();
-        DrawHologram();
-        XrSetOverlayImage(OVL_KEYPAD, g_keypadPx);
-        XrSetOverlayImage(OVL_HOLOGRAM, g_holoPx);
+        DrawChanged(now, true);
         g_nextDraw = now + 1.0 / 30;
     }
 }
@@ -637,7 +693,7 @@ int StratTerminalKeys(const StratInput& in, bool on)
         if (shown) { shown = false; XrSetOverlay(OVL_KEYPAD, false, {}, 0); PointerShow(false, {}, {}, {}, NULL); }
         return -1;
     }
-    if (!shown) { shown = true; KeyPressReset(g_press); g_inputCount = 0; }
+    if (!shown) { shown = true; KeyPressReset(g_press); g_inputCount = 0; g_keypadShown = 0; }
     g_lastIn = in; /* (the lab's key presses aim at it) */
     KeyPanel pad = {in.c, in.right, in.up, in.n, g_cfg.keypadSize, 0.5f, 0.5f};
     int pressed = KeyPressTrack(g_press, pad, in.tip, kKeys, 4, now);
@@ -646,8 +702,7 @@ int StratTerminalKeys(const StratInput& in, bool on)
     XrSetOverlay(OVL_KEYPAD, true, Pose(in.right, in.up, in.n, in.c), g_cfg.keypadSize);
     if (now >= g_nextDraw)
     {
-        DrawKeypad();
-        XrSetOverlayImage(OVL_KEYPAD, g_keypadPx);
+        DrawChanged(now, false);
         g_nextDraw = now + 1.0 / 30;
     }
     return pressed;

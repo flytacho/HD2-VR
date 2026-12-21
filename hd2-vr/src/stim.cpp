@@ -32,6 +32,7 @@ static void* SpawnDetour(void* world, const uint64_t* resource, const uint64_t* 
 static void LinkDetour(void* world, void* child, int32_t childNode, void* parent, uint16_t parentNode)
 {
     g_link(world, child, childNode, parent, parentNode);
+    CarryLinked(world, child, childNode, parent, parentNode);
     if (NowSeconds() >= g_watchUntil || !child || !parent || !g_avatar.unit) return;
     void* me = g_eng.unitFromHandle(g_avatar.unit);
     if (parent != me) return;
@@ -91,7 +92,7 @@ static void Drop()
 /* each game frame: true while the syringe is in the hand (the picture is not wanted then) */
 bool StimHold(bool on)
 {
-    if (!on || !g_ready || !g_stimRes || GameState() != HF_STATE_MISSION || !g_avatar.unit || g_avatar.arm[0][3] < 0) { Drop(); return false; }
+    if (!on || Lefty() || !g_ready || !g_stimRes || GameState() != HF_STATE_MISSION || !g_avatar.unit || g_avatar.arm[0][3] < 0) { Drop(); return false; }
     void* world = g_eng.mainWorld();
     if (g_unit && (world != g_world || !Alive(g_unit))) { g_unit = 0; g_world = NULL; }
     if (g_unit) return true;

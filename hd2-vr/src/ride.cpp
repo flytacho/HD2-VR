@@ -69,15 +69,23 @@ void RideSee(bool mission, V3 root, const M3& body, V3 headBone, double now)
     by.boardedAt = g_ride.boardedAt;
     g_ride = by;
     g_ride.what = what;
+    g_ride.in = in;
     if (!what || (what == RIDE_GUN && !carGun)) g_ride.unit = 0; /* (on foot; a gun that stands on the ground) */
     g_ride.driver = wheel;
     const char* kNames[] = {"on foot", carGun ? "at a vehicle's gun" : "at a gun that stands by itself", "in a mech", "in a car"};
     static int logs;
     if (logs++ < 60)
-        LOG("ride: %s%s (selection %u, held %016llx, its model %.2f m from the hand; a vehicle %s, you at %.2f %.2f %.2f in it, the head %.2f m over it)",
+        LOG("ride: %s%s (selection %u, held %016llx, its model %.2f m from the hand; a vehicle %s (%016llx), you at %.2f %.2f %.2f in it, the head %.2f m over it)%s",
             kNames[what], g_ride.driver ? ", at the wheel" : "", g_selection, (unsigned long long)g_heldResource, apart ? (double)Len(gun.root - hand) : 0.0,
-            vehicle ? "here" : "not near", (double)in.x, (double)in.y, (double)in.z, vehicle ? (double)over : 0.0);
+            vehicle ? "here" : "not near", vehicle ? (unsigned long long)by.kind : 0ull, (double)in.x, (double)in.y, (double)in.z, vehicle ? (double)over : 0.0,
+            RideSeatPad() ? ": the triggers also go to the game's pad (a tall vehicle's seat: its wheel or its gun)" : "");
 }
+
+/* A seat high in a big vehicle - the GATER drill truck of the mobile E-711 extraction (its seat 3.5 m over its middle; the
+ * user: "I couldn't move the truck") - holds a gun, so it was taken for a gun's seat: the triggers fired (the mouse) and
+ * the game's pad, whose right trigger is the gas on a vehicle, got none. There the triggers go to the pad too: at the wheel
+ * the right one drives and the left brakes, at a gun the pad's right trigger fires as the mouse does. */
+bool RideSeatPad() { return g_ride.what == RIDE_GUN && g_ride.unit && !g_ride.mech && g_ride.in.z > 2.0f; }
 
 /* in a car or at its gun: what you see goes with it */
 static bool InCar() { return g_ride.unit && (g_ride.what == RIDE_CAR || g_ride.what == RIDE_GUN); }
@@ -196,7 +204,8 @@ Drive RideDrive(const InputState& in, V3 right, double now)
         auto& w = g_wheel[h];
         V3 at = ToV(s.grip.position);
         bool hold = s.valid && s.squeeze > (w.on ? 0.35f : 0.6f);
-        if (hold && !w.on) { w.middle = at + right * (h ? -0.17f : 0.17f); w.angle = h ? 0 : 3.14159265f; XrHaptic(h, 0.5f, 0.04f); }
+        bool onRight = ArmOf(h) == 1;
+        if (hold && !w.on) { w.middle = at + right * (onRight ? -0.17f : 0.17f); w.angle = onRight ? 0 : 3.14159265f; XrHaptic(h, 0.5f, 0.04f); }
         w.on = hold;
         if (!hold) continue;
         holding++;

@@ -13,6 +13,7 @@
  * hand's direction before the game throws. */
 #include "common.h"
 #include "draw.h"
+#include "grip.h"
 
 /* ---- the game's camera unit ---- */
 
@@ -272,8 +273,6 @@ void ThrowRelease(V3 v, int how)
     LOG("throw: let go at %.1f m/s, %.0f deg up: the game's aim turns to the hand's direction first", (double)speed, (double)(g_throw.pitch / kDeg));
 }
 
-bool ThrowPending() { return g_throw.active; }
-
 /* each frame: the throw goes once the game's camera points the hand's way (or 0.16 s have passed) */
 static void ThrowTick(float gameYaw, float gamePitch)
 {
@@ -312,6 +311,7 @@ static V3 PeakVelocity(int hand)
  * (CameraSyncFrustum), so the image fills the headset instead of a window in it. */
 
 static uintptr_t g_cameraObj;
+static uint32_t g_cameraTag; /* a camera object's first dword (its type), as the VR camera's: kept while its object is forgotten */
 static uintptr_t g_cameraOff, g_cameraInner;   /* where the camera unit keeps it: unit + off, then (inner != ~0) + inner */
 static int g_cameraObjTries;
 /* No writes into the game - the camera, its object, the Helldiver's bones - until then: for 2 s after the game's state
@@ -365,8 +365,33 @@ static uintptr_t FindCameraObject(uintptr_t unit)
 }
 
 uintptr_t GameCameraObject() { return g_cameraObj; }
+/* the VR camera unit's camera object even while it is forgotten (a world just came): through the unit, as last found */
+uintptr_t GameVrCameraObject()
+{
+    if (g_cameraObj) return g_cameraObj;
+    void* u = g_cameraRef ? g_eng.unitFromHandle(g_cameraRef) : NULL;
+    uintptr_t p = 0;
+    if (!u || !g_cameraOff || g_hf->read((uintptr_t)u + g_cameraOff, &p, 8) || !p) return 0;
+    if (g_cameraInner != ~(uintptr_t)0 && g_hf->read(p + g_cameraInner, &p, 8)) return 0;
+    return p;
+}
 
 static float g_gameFov = -1;     /* the game's own field of view, read before the first write */
+static float g_lastWrittenFov;
+
+/* The VR camera unit's camera object looked for without writing anything (a film through it in the cinema, where play's
+ * ApplyCameraOptics does not run): only reads, twice a second, never while writes are held. */
+static void FindCameraQuietly(void* cameraUnit, double now)
+{
+    static double nextTry;
+    if (g_cameraObj || !cameraUnit || now < nextTry || now < g_cameraHoldUntil) return;
+    nextTry = now + 0.5;
+    g_cameraObj = FindCameraObject((uintptr_t)cameraUnit);
+    if (!g_cameraObj) return;
+    g_hf->read(g_cameraObj, &g_cameraTag, 4);
+    float seen = 0;
+    if (!g_hf->read(g_cameraObj + 0x34, &seen, 4) && fabsf(seen - g_lastWrittenFov) > 0.001f) g_gameFov = seen;
+}
 static bool g_opticsChanged;
 
 /* the cached object still the one the live camera unit leads to, and still a camera */
@@ -383,18 +408,48 @@ static bool CameraObjectLive(uintptr_t unit)
  * set 20 degrees (a telephoto on the pod), and that picture, shown across the headset's 104, looked stretched and turned
  * five times too fast. CameraSyncFrustum, which hands a camera's field of view to the renderer, is hooked (main.cpp):
  * this one's is the headset's again just before it goes. */
-static float g_forceFov, g_lastWrittenFov;
+static float g_forceFov;
+/* What the renderer's copy of the camera gets, when it is not the symmetric view the field of view says: the eye's own reach to each
+ * side. The engine knows such a camera: 32 bytes from +0x34, the vertical field of view, the left, right, lower and upper tangent
+ * (the left and lower negative), two it adds to the projection, and how to read them - 0 by the field of view, 1 a frustum at the
+ * near plane, 2 these tangents (its projection builder, helldivers2.exe+0x4CE830, disassembled in the 0.39 lab). The object itself
+ * keeps the symmetric one: the game places its markers with it, on a layer that is shown over both eyes' views (hud.cpp). */
+static bool g_forceLop;
+static Span g_forceSpan;
 static float g_zNear, g_zFar;   /* the camera's near and far planes as last set (0: unknown) */
 static int g_syncOverrides;
 static float g_syncGameFov;
-void CameraBeforeSync(void* camera)
+struct Frustum { float fov, left, right, bottom, top, addX, addY; uint32_t how; };
+static Frustum Lopsided(float fov, const Span& s) { return {fov, -s.l, s.r, -s.b, s.t, 0, 0, 2}; }
+static Frustum g_syncKept; /* (the object's own, while the renderer's copy is taken) */
+static bool g_lopKeep;     /* the eye's reach left in the object until the next frame's optics (lab "lopkeep") */
+static bool g_objLop;      /* ... it holds it now; g_syncKept is its own */
+void GameLopKeep(bool keep) { g_lopKeep = keep; LOG("lab: the eye's own reach %s", keep ? "kept in the camera object through the frame" : "in the renderer's copy alone"); }
+static void ObjOwnBack()
+{
+    if (g_objLop && g_cameraObj) g_hf->write(g_cameraObj + 0x34, &g_syncKept, sizeof g_syncKept);
+    g_objLop = false;
+}
+/* true: the object holds the eye's own view now, for this one copy; CameraAfterSync puts back what it had */
+bool CameraBeforeSync(void* camera)
 {
     float want = g_forceFov, now = 0;
     uintptr_t obj = g_cameraObj;
-    if (want <= 0 || !obj || (uintptr_t)camera != obj || g_hf->read(obj + 0x34, &now, 4) || fabsf(now - want) < 0.001f) return;
-    g_syncOverrides++;
-    g_syncGameFov = g_gameFov = now; /* the game's latest own field of view (the menus get it back) */
-    g_hf->write(obj + 0x34, &want, 4);
+    if (want <= 0 || !obj || (uintptr_t)camera != obj || g_hf->read(obj + 0x34, &now, 4)) return false;
+    if (fabsf(now - want) >= 0.001f)
+    {
+        g_syncOverrides++;
+        g_syncGameFov = g_gameFov = now; /* the game's latest own field of view (the menus get it back) */
+        g_hf->write(obj + 0x34, &want, 4);
+    }
+    if (!g_forceLop || (!g_objLop && g_hf->read(obj + 0x34, &g_syncKept, sizeof g_syncKept))) return false;
+    Frustum f = Lopsided(want, g_forceSpan);
+    return !g_hf->write(obj + 0x34, &f, sizeof f);
+}
+void CameraAfterSync(void* camera)
+{
+    if (g_lopKeep) { g_objLop = true; return; }
+    g_hf->write((uintptr_t)camera + 0x34, &g_syncKept, sizeof g_syncKept);
 }
 
 static void ForgetCameraObject(const char* why)
@@ -404,6 +459,8 @@ static void ForgetCameraObject(const char* why)
     g_cameraObjTries = 0;
     g_opticsChanged = false;
     g_forceFov = 0;
+    g_forceLop = false;
+    g_objLop = false;
 }
 
 /* Gives the camera back the game's own field of view and near plane (cinema: the menus look as the game draws them). */
@@ -411,6 +468,8 @@ static float RestoreCameraOptics()
 {
     float fallback = g_cfg.verticalFovDeg * kDeg;
     g_forceFov = 0; /* the game's own from here on, whoever syncs it */
+    g_forceLop = false;
+    ObjOwnBack();
     if (!g_cameraObj || g_gameFov <= 0) return fallback;
     if (g_opticsChanged && g_cameraRef && CameraObjectLive((uintptr_t)g_eng.unitFromHandle(g_cameraRef)))
     {
@@ -424,30 +483,81 @@ static float RestoreCameraOptics()
 /* The vertical field of view that covers the headset's: the eyes' reach up and down, and to the sides (the outer side of
  * each: one picture serves both), with the margin; the picture's shape (window_width x window_height) gives the sides
  * tan(up) * width / height, so a picture narrower than tall (1832x1920) widens it until the sides are covered too. */
-static float HeadsetFov(const InputState& in)
+static float SymmetricUp(const Span s[2], float aspect)
 {
-    float half = 0, side = 0, margin = g_cfg.fovMarginDeg * kDeg * 0.5f;
+    float up = fmaxf(fmaxf(s[0].b, s[0].t), fmaxf(s[1].b, s[1].t)), side = fmaxf(fmaxf(s[0].l, s[0].r), fmaxf(s[1].l, s[1].r));
+    return fmaxf(up, side / fmaxf(aspect, 0.1f));
+}
+/* How far each eye sees, seen from the head (its displays may be turned outwards, as an Index's are), with the margin a quick turn
+ * of the head needs. Both eyes as far up and down as the further: a step between them would show. */
+static Span g_reach[2];
+static bool g_reachKnown;
+static bool EyeReach(const InputState& in, Span s[2])
+{
+    if (!in.eyesValid) return false;
+    float margin = g_cfg.fovMarginDeg * kDeg * 0.5f;
+    Q back = QConj(ToQ(in.head.orientation));
     for (int e = 0; e < 2; e++)
     {
-        half = fmaxf(half, fmaxf(in.eyeFov[e].angleUp, -in.eyeFov[e].angleDown));
-        side = fmaxf(side, fmaxf(-in.eyeFov[e].angleLeft, in.eyeFov[e].angleRight));
+        const XrFovf& f = in.eyeFov[e];
+        Q turn = QMul(back, ToQ(in.eye[e].orientation));
+        Span& o = s[e];
+        o = {0, 0, 0, 0};
+        for (int c = 0; c < 4; c++)
+        {
+            V3 d = QRot(turn, V3{tanf(c & 1 ? f.angleRight : f.angleLeft), tanf(c & 2 ? f.angleUp : f.angleDown), -1});
+            if (d.z > -0.05f) return false;
+            float x = d.x / -d.z, y = d.y / -d.z;
+            o.l = fmaxf(o.l, -x); o.r = fmaxf(o.r, x); o.b = fmaxf(o.b, -y); o.t = fmaxf(o.t, y);
+        }
+        auto wider = [margin](float v) { return tanf(Clampf(atanf(v) + margin, 0.2f, 1.4f)); };
+        o = {wider(o.l), wider(o.r), wider(o.b), wider(o.t)};
     }
+    s[0].b = s[1].b = fmaxf(s[0].b, s[1].b);
+    s[0].t = s[1].t = fmaxf(s[0].t, s[1].t);
+    memcpy(g_reach, s, sizeof g_reach);
+    if (!g_reachKnown)
+    {
+        g_reachKnown = true;
+        LOG("view: the left eye sees %.0f deg left, %.0f right, %.0f down, %.0f up, the right one %.0f left, %.0f right (with %.0f of margin a side)", (double)(atanf(s[0].l) / kDeg),
+            (double)(atanf(s[0].r) / kDeg), (double)(atanf(s[0].b) / kDeg), (double)(atanf(s[0].t) / kDeg), (double)(atanf(s[1].l) / kDeg), (double)(atanf(s[1].r) / kDeg), (double)(margin / kDeg));
+    }
+    return true;
+}
+/* what each eye sees of the symmetric picture of that shape that holds both eyes' views (graphics.cpp: the picture's size) */
+bool GameTrim(float aspect, float* across, float* down)
+{
+    *across = *down = 1;
+    if (!g_reachKnown || !g_cfg.controlFov) return false;
+    float up = SymmetricUp(g_reach, aspect);
+    *across = Clampf(fmaxf(g_reach[0].l + g_reach[0].r, g_reach[1].l + g_reach[1].r) / (2 * up * aspect), 0.4f, 1);
+    *down = Clampf((g_reach[0].b + g_reach[0].t) / (2 * up), 0.4f, 1);
+    return true;
+}
+/* (the HUD's size on the visor: what it was with the levels' symmetric pictures, whatever the picture's reach now) */
+float GameHudAcross() { return g_reachKnown ? SymmetricUp(g_reach, 1832.0f / 1920.0f) * 1832.0f / 1920.0f : 1.28f; }
+static float HeadsetFov(const InputState& in)
+{
+    Span s[2];
+    if (!EyeReach(in, s)) memcpy(s, g_reach, sizeof s);
     int fw, fh;
     XrFrameSize(&fw, &fh);
     float aspect = fw > 0 && fh > 0 ? (float)fw / (float)fh : 1.0f;
-    float up = fmaxf(tanf(Clampf(half + margin, 0.3f, 1.4f)), tanf(Clampf(side + margin, 0.3f, 1.4f)) / aspect);
-    return Clampf(2 * atanf(up), 40 * kDeg, 130 * kDeg);
+    return Clampf(2 * atanf(SymmetricUp(s, aspect)), 40 * kDeg, 130 * kDeg);
 }
 
 /* Sets the game camera's field of view (and near plane in first person); returns the vertical field of view the frame
- * renders with. */
-static float ApplyCameraOptics(void* cameraUnit, const InputState& in, bool firstPerson)
+ * renders with. own: the one eye's own reach, which the renderer's copy gets (the object stays symmetric). */
+static float ApplyCameraOptics(void* cameraUnit, const InputState& in, bool firstPerson, const Span* own = NULL)
 {
+    g_forceLop = false;
+    ObjOwnBack();
     float fallback = g_cfg.verticalFovDeg * kDeg;
     if (!g_cfg.controlFov || !in.eyesValid || !g_eng.cameraSyncFrustum || NowSeconds() < g_cameraHoldUntil) return fallback;
     if (!g_cameraObj && g_cameraObjTries < 5)
     {
         g_cameraObj = FindCameraObject((uintptr_t)cameraUnit);
+        if (g_cameraObj) g_hf->read(g_cameraObj, &g_cameraTag, 4);
         if (!g_cameraObj && ++g_cameraObjTries == 5) LOG("camera: its object was not found; the view stays at the game's field of view");
         /* the camera object outlives the game's worlds: what it holds may be the mod's own last write (the 0.17 test's
          * launch read 104), not the game's */
@@ -472,7 +582,8 @@ static float ApplyCameraOptics(void* cameraUnit, const InputState& in, bool firs
     float fov = HeadsetFov(in);
     if (g_hf->write(g_cameraObj + 0x34, &fov, 4)) { ForgetCameraObject("its field of view could not be written"); return fallback; }
     g_forceFov = g_lastWrittenFov = fov;
-    g_eng.cameraSyncFrustum((void*)g_cameraObj);
+    if (own) { g_forceLop = true; g_forceSpan = *own; }
+    g_eng.cameraSyncFrustum((void*)g_cameraObj); /* (hooked: CameraBeforeSync) */
     static double nextSyncLog;
     if (g_syncOverrides && NowSeconds() >= nextSyncLog)
     {
@@ -513,6 +624,7 @@ static LRESULT CALLBACK KeyMessage(int code, WPARAM removed, LPARAM message)
 void GameSetPerson(bool first) { g_cfg.firstPerson = first; g_relInit = false; }
 void GameRecenter() { g_recenter = true; }
 V3 GameAhead() { return WorldDir({0, 0, -1}); }
+V3 GameLocal(V3 world) { return LocalPoint(world); }
 
 static void GameKeys()
 {
@@ -527,7 +639,13 @@ static void GameKeys()
     auto pressed = [keys](int vk) { return ((keys >> (vk - VK_F1)) & 1) != 0; };
     static const struct { int vk, option; const char* name; } kKeys[] = {{VK_F1, OPT_HUD, "F1"}, {VK_F2, OPT_WALK, "F2"}, {VK_F3, OPT_GRAPHICS, "F3"},
         {VK_F5, OPT_LOCK, "F5"}, {VK_F6, OPT_3D, "F6"}, {VK_F7, OPT_VIEW, "F7"}};
-    for (auto& k : kKeys) if (pressed(k.vk)) OptionNext(k.option, k.name);
+    for (auto& k : kKeys)
+    {
+        if (!pressed(k.vk)) continue;
+        /* (OFXR Bridge has F7 for itself: it pauses there) */
+        if (k.vk == VK_F7 && !strcmp(XrFrameGenName(), "OFXR Bridge")) { LOG("F7: left to OFXR Bridge (the view: game menu, VR settings)"); continue; }
+        OptionNext(k.option, k.name);
+    }
     if (pressed(VK_F9)) { GameRecenter(); LOG("F9: recenter"); }
     if (pressed(VK_F10)) { g_cfg.cameraOverride = !g_cfg.cameraOverride; LOG("F10: VR control %s", g_cfg.cameraOverride ? "on" : "off"); }
     if (pressed(VK_F11)) XrRequestRetry();
@@ -546,13 +664,14 @@ static double g_aDownAt = -1; /* A went down then (a tap dives; held, the climb 
 static bool g_aHolding;
 static double g_nextStats;
 
-enum { Z_PRIMARY, Z_SECONDARY, Z_SUPPORT, Z_STIM, Z_COUNT };
+enum { Z_PRIMARY, Z_SECONDARY, Z_SUPPORT, Z_STIM, Z_MAGAZINE, Z_COUNT };
 struct Zone { float right, up, forward, radius; const char* name; };
 static const Zone kZones[Z_COUNT] = {
     {0.18f, -0.12f, -0.12f, 0.17f, "primary (right shoulder)"},
     {0.22f, -0.65f, 0.00f, 0.18f, "secondary (right hip)"},
     {-0.18f, -0.12f, -0.12f, 0.17f, "support (left shoulder)"},
     {0.00f, -0.22f, 0.06f, 0.10f, "stim (neck)"},
+    {-0.20f, -0.60f, 0.05f, 0.18f, "magazines (left hip; RELOAD by hand only)"},
 };
 
 static int ZoneAt(V3 hand, V3 head, V3 flatForward)
@@ -561,10 +680,46 @@ static int ZoneAt(V3 hand, V3 head, V3 flatForward)
     V3 right = Norm(Cross(flatForward, up));
     for (int z = 0; z < Z_COUNT; z++)
     {
-        V3 c = head + right * kZones[z].right + up * kZones[z].up + flatForward * kZones[z].forward;
+        if (z == Z_MAGAZINE && !g_cfg.reloadByHand) continue;
+        V3 c = head + right * (Lefty() ? -kZones[z].right : kZones[z].right) + up * kZones[z].up + flatForward * kZones[z].forward;
         if (Len(hand - c) < kZones[z].radius) return z;
     }
     return -1;
+}
+
+/* Both sticks clicked together: the menu button, for as long as both are down (a tap START, held READY UP, as that button). SteamVR
+ * keeps a Touch controller's own menu button for its dashboard (testers on it had to reach for Esc). A click alone waits 70 ms for
+ * the other stick's, and comes whole if it was shorter. */
+static void SticksAsMenu(InputState& in, double now)
+{
+    static bool was[2], both;
+    static double at[2] = {-1, -1}, until[2] = {-1, -1};
+    bool raw[2], fresh = false;
+    for (int h = 0; h < 2; h++)
+    {
+        raw[h] = in.hand[h].stickClick;
+        if (raw[h] && !was[h]) { at[h] = now; fresh = true; }
+    }
+    if (!both && fresh && raw[0] && raw[1] && fabs(at[0] - at[1]) < 0.2) /* (a sprint's click, then the next weapon's, is no menu) */
+    {
+        both = true;
+        static int logs;
+        if (logs++ < 10) LOG("menu: both sticks clicked: the menu button");
+    }
+    if (both)
+    {
+        in.hand[0].menu |= raw[0] && raw[1];
+        in.hand[0].stickClick = in.hand[1].stickClick = false;
+        both = raw[0] || raw[1];
+    }
+    else
+        for (int h = 0; h < 2; h++)
+        {
+            /* (a click shorter than the wait comes after it, as long as it was: never for one frame alone, which the game may not see) */
+            if (!raw[h] && was[h] && now - at[h] <= 0.07) until[h] = now + fmax(now - at[h], 0.05);
+            in.hand[h].stickClick = raw[h] ? now - at[h] > 0.07 : now < until[h];
+        }
+    memcpy(was, raw, sizeof was);
 }
 
 static bool Rising(float now, float before, float at) { return now >= at && before < at; }
@@ -577,8 +732,16 @@ static void* g_cameraUnit;
 /* lab marktest: every 7th frame's camera 3 km up (a frame of empty sky or space), to find which frame a present shows */
 static bool MarkThisFrame() { return XrMarkTestActive() && XrNextPushSerial() % 7 == 0; }
 
+/* the camera as the last render step set it: the game's next update places its HUD's markers for that (see Tick) */
+static uint32_t g_tickNo, g_camTick;
+static XrPosef g_camPose;
+static float g_camFov;
+static int g_camEye = -1;
+static bool g_camMarked, g_camLop;
+static Span g_camSpan;
 static void SetCamera(const XrPosef& renderPose, bool marked)
 {
+    g_camTick = g_tickNo; g_camPose = renderPose; g_camMarked = marked; g_camFov = 0; g_camEye = -1; g_camLop = false;
     Q rq = ToQ(renderPose.orientation);
     V3 camPos = WorldPoint(ToV(renderPose.position));
     if (marked) camPos.z += 3000.0f;
@@ -609,7 +772,11 @@ uintptr_t GameFindCameraObject(void* unit)
 {
     uintptr_t u = (uintptr_t)unit, sg = SceneGraph(u);
     uint32_t tag = 0;
-    if (!u || !sg || !g_cameraObj || g_hf->read(g_cameraObj, &tag, 4)) return 0;
+    if (g_cameraObj && !g_hf->read(g_cameraObj, &tag, 4) && tag) g_cameraTag = tag;
+    tag = g_cameraTag;
+    /* (a world just swapped in - a launch, a cutscene - the VR camera's object is forgotten: its kept type and its unit's object) */
+    uintptr_t vr = GameVrCameraObject();
+    if (!u || !sg || !tag) return 0;
     for (uintptr_t off = 0; off < 0x1000; off += 8)
     {
         uintptr_t p = 0;
@@ -619,7 +786,7 @@ uintptr_t GameFindCameraObject(void* unit)
             uintptr_t q = p;
             uint32_t t = 0;
             if (inner < 0x40 && g_hf->read(p + inner, &q, 8)) continue;
-            if (q != g_cameraObj && LooksLikeCamera(q, sg) && !g_hf->read(q, &t, 4) && t == tag) return q;
+            if (q != vr && LooksLikeCamera(q, sg) && !g_hf->read(q, &t, 4) && t == tag) return q;
         }
     }
     return 0;
@@ -633,12 +800,50 @@ static XrPosef Beside(XrPosef head, float side)
     return head;
 }
 
+/* (stereo=3) Aiming down a sight: the eye the gun's line runs back to, a little behind its sight; -1 none. With 4 cm on and 7 off, and a
+ * fifth of a second either way, so a gun that only passes the eye changes nothing. */
+/* Measured in the 0.39 lab, aiming still (the worst spot's change from a picture to the next, of 255; frames a second):
+ *   by turns 96 / 70 (41) - the aiming eye 2 of 3: 68 / 49 (41) - every frame: 17 / 1 (42), but the other eye made from it alone, its gun
+ *   hollow, the lens's black beside it - both eyes: 1 / 1 (30). So both eyes, for as long as the gun is up: the frame rate of 3D on. */
+static int g_aimPolicy = -1; /* lab "aimeyes": 0 by turns as ever, 1 that eye two frames of three, 2 that eye every frame, 3 both eyes; -1 hd2vr.ini's */
+void GameAimPolicy(int p) { g_aimPolicy = p; LOG("lab: aiming in fast 3D: %s", p == 0 ? "by turns" : p == 1 ? "the aiming eye two frames of three" : p == 2 ? "the aiming eye every frame" : "both eyes drawn"); }
+static int AimingEye(V3 head, V3 right, float half, double now)
+{
+    static int eye = -1, want = -1;
+    static double since;
+    GunPoints g;
+    int seen = -1;
+    float best = eye >= 0 ? 0.07f : 0.04f;
+    if (WeaponsGunPoints(&g) && g.haveRoot && g.haveMuzzle && !WeaponsHeld().melee)
+    {
+        V3 from = g.haveSight ? g.sight : g.root, fwd = Norm(g.muzzle - from, g.fwd);
+        for (int e = 0; e < 2; e++)
+        {
+            V3 d = head + right * (e ? half : -half) - from;
+            float along = Dot(d, fwd), off = Len(d - fwd * along);
+            if (along < 0.03f && along > -0.6f && off < best) { best = off; seen = e; }
+        }
+    }
+    if (seen != want) { want = seen; since = now; }
+    if (want != eye && now - since > 0.2)
+    {
+        eye = want;
+        static int logs;
+        if (logs++ < 20) LOG("eyes: by turns: %s", eye < 0 ? "no longer aiming" : eye ? "aiming with the right eye" : "aiming with the left eye");
+    }
+    return eye;
+}
+
 /* The second camera (eyes.cpp) at that eye, with the VR camera's field of view and planes (fov, nearZ > 0: its own) - set
  * before the world's update, as the VR camera's own pose is (the renderer draws from its copy of a camera, synced then). */
-static void PlaceRightCamera(uint32_t unit, uintptr_t camera, const XrPosef& eye, float fov = 0, float nearZ = 0)
+static void PlaceRightCamera(uint32_t unit, uintptr_t camera, const XrPosef& eye, float fov = 0, float nearZ = 0, uintptr_t opticsFrom = 0, uintptr_t inWorld = 0,
+                             const Span* own = NULL)
 {
+    uintptr_t world = inWorld ? inWorld : g_world;
     void* u = unit ? g_eng.unitFromHandle(unit) : NULL;
-    if (!u || !camera || !g_cameraObj || !g_world) return;
+    /* its planes: the VR camera's - or in a scene, the scene camera's own (a launch's far plane is not a ship's) */
+    uintptr_t from = opticsFrom ? opticsFrom : g_cameraObj;
+    if (!u || !camera || !from || !world) return;
     Q rq = ToQ(eye.orientation);
     V3 camPos = WorldPoint(ToV(eye.position));
     V3 r = WorldDir(QRot(rq, {1, 0, 0})), f = WorldDir(QRot(rq, {0, 0, -1})), up = WorldDir(QRot(rq, {0, 1, 0}));
@@ -649,13 +854,16 @@ static void PlaceRightCamera(uint32_t unit, uintptr_t camera, const XrPosef& eye
     pose[6] = up.x; pose[7] = up.y; pose[8] = up.z;
     pose[9] = camPos.x; pose[10] = camPos.y; pose[11] = camPos.z;
     g_eng.setLocalPose(unit, 0, pose);
-    g_eng.updateUnit((void*)g_world, u);
+    g_eng.updateUnit((void*)world, u);
     float optics[4];
-    if (!g_hf->read(g_cameraObj + 0x28, optics, 16))
+    if (!g_hf->read(from + 0x28, optics, 16))
     {
         if (nearZ > 0) optics[0] = nearZ;
         if (fov > 0) optics[3] = fov;
-        g_hf->write(camera + 0x28, optics, 16);
+        Frustum f = {optics[3], 0, 1, 0, 1, 0, 0, 0};
+        if (own) f = Lopsided(optics[3], *own);
+        g_hf->write(camera + 0x28, optics, 12);
+        g_hf->write(camera + 0x34, &f, sizeof f);
         if (g_eng.cameraSyncFrustum) g_eng.cameraSyncFrustum((void*)camera);
         if (g_eng.cameraSyncRange) g_eng.cameraSyncRange((void*)camera);
     }
@@ -701,7 +909,10 @@ static int16_t PadAxis(float v) { return (int16_t)(Clampf(v, -1, 1) * 32767.0f);
  * between. Through the virtual pad's stick any angle goes, and half a push walks slowly; W A S D know eight. */
 static V3 g_walk;            /* the left stick, turned: x right, y ahead, as the game's camera sees it */
 static bool g_straight;      /* the stick as it is, through the keys: in a mech */
-bool g_emoteWheel;
+bool g_emoteWheel, g_commandWheel;
+static float g_commandX, g_commandY; /* its pick: the right stick, or the left hand moved that way */
+/* a wheel or the gun's switches have the right stick */
+static bool StickTaken() { return g_emoteWheel || g_commandWheel || SwitchesOn(); }
 static bool g_canEmote;     /* in a mission, on foot and free (the wheel during a launch on the ship crashed the game) */
 static double g_emoteUntil; /* an emote is playing: the arms are the game's animation's (you see your Helldiver salute) */
 static double g_walkAt = -1;
@@ -754,8 +965,76 @@ static void DriveCar(const InputState& in, bool pad, double now)
  * keyboard's W A S D are code arrows then - the mod sends the arrow keys, but the game reads W A S D too - so the walk
  * goes through the pad's stick, as a gamepad player walks while entering a code: stratagem_walk), and in interaction
  * mode what terminal.cpp says */
-static void FeedPad(const InputState& in, bool menus)
+/* The war table by hand (0.35.1): its globe is a hologram before you (the game's own, the one its pointer and its operations
+ * are on, which the pad's left stick turns: the 0.35.1 lab). Close a grip and move the hand, and the globe's face goes with it,
+ * as a real globe's would - the stick against the hand's way across the game's view, as fast as the hand goes. A quick
+ * squeeze without a move is still the pad's bumper (the next or the last mission); the right trigger takes what is under the
+ * game's pointer (A). The user, of 0.35: "continue work on the war table so it works as an interaction instead of a
+ * floating window". */
+static struct TableHandState { bool on, hold; float lx, ly; double tapUntil[2]; } g_tableHand;
+static void TableHand(const InputState& in, bool table, V3 camRightLocal, V3 camUpLocal, double now, float dt)
 {
+    static bool down[2], dragging[2];
+    static double downAt[2];
+    static V3 from[2], last[2];
+    static float vx, vy;
+    static int logs;
+    g_tableHand.on = table;
+    if (!table)
+    {
+        down[0] = down[1] = dragging[0] = dragging[1] = false;
+        vx = vy = 0;
+        g_tableHand.hold = false;
+        g_tableHand.lx = g_tableHand.ly = 0;
+        return;
+    }
+    float mx = 0, my = 0;
+    int moving = 0;
+    for (int h = 0; h < 2; h++)
+    {
+        const HandState& s = in.hand[h];
+        V3 p = ToV(s.grip.position);
+        bool closed = s.valid && s.squeeze > (down[h] ? 0.35f : 0.6f);
+        if (closed && !down[h])
+        {
+            down[h] = true;
+            downAt[h] = now;
+            from[h] = last[h] = p;
+            dragging[h] = false;
+        }
+        else if (!closed && down[h])
+        {
+            if (!dragging[h] && now - downAt[h] < 0.35) g_tableHand.tapUntil[h] = now + 0.1; /* (the bumper) */
+            down[h] = dragging[h] = false;
+        }
+        if (!down[h]) continue;
+        if (!dragging[h] && Len(p - from[h]) > 0.03f)
+        {
+            dragging[h] = true;
+            XrHaptic(h, 0.2f, 0.02f);
+            if (logs++ < 20) LOG("war table: the %s hand turns the globe", h ? "right" : "left");
+        }
+        if (dragging[h] && dt > 0)
+        {
+            V3 v = (p - last[h]) * (1.0f / dt);
+            mx += Dot(v, camRightLocal);
+            my += Dot(v, camUpLocal);
+            moving++;
+        }
+        last[h] = p;
+    }
+    float k = 1 - expf(-dt * 12);
+    vx += ((moving ? -mx / moving : 0) - vx) * k;
+    vy += ((moving ? -my / moving : 0) - vy) * k;
+    g_tableHand.hold = down[0] || down[1];
+    g_tableHand.lx = Clampf(vx * 2.2f, -1, 1);
+    g_tableHand.ly = Clampf(vy * 2.2f, -1, 1);
+}
+
+static InputState Physical(const InputState& in);
+static void FeedPad(const InputState& hands, bool menus)
+{
+    const InputState in = menus ? Physical(hands) : hands;
     const HandState& L = in.hand[0];
     const HandState& R = in.hand[1];
     PadState p;
@@ -804,6 +1083,7 @@ static void FeedPad(const InputState& in, bool menus)
             g_emoteWheel = wheelSince >= 0;
             if (now < playStartUntil) p.buttons |= PAD_START;
             if (g_emoteWheel) { p.buttons |= PAD_DLEFT; p.rx = PadAxis(R.stick.x); p.ry = PadAxis(R.stick.y); }
+            if (g_commandWheel) { p.buttons |= PAD_RB; p.rx = PadAxis(g_commandX); p.ry = PadAxis(g_commandY); }
             stale = L.menu; /* (a menu that opens while it is held: neither START nor READY UP until it is pressed again) */
             since = -1;
         }
@@ -822,9 +1102,9 @@ static void FeedPad(const InputState& in, bool menus)
         }
         if (menus && now < startUntil) p.buttons |= PAD_START;
     }
-    if (!menus && (StratOpen() ? g_cfg.stratagemWalk : g_cfg.walkStick && !g_straight))
+    if (!menus && (RideSeatPad() || (StratOpen() ? g_cfg.stratagemWalk : g_cfg.walkStick && !g_straight)))
     {
-        bool turned = NowSeconds() - g_walkAt < 0.25;
+        bool turned = NowSeconds() - g_walkAt < 0.25 && !RideSeatPad(); /* (a big vehicle's wheel: the stick as it is, to steer) */
         p.lx = PadAxis(turned ? g_walk.x : L.stick.x);
         p.ly = PadAxis(turned ? g_walk.y : L.stick.y);
     }
@@ -833,6 +1113,11 @@ static void FeedPad(const InputState& in, bool menus)
         p.lx = PadAxis(g_drive.steer); p.ly = 0;
         p.rt = (uint8_t)(Clampf(g_drive.gas, 0, 1) * 255);
         p.lt = (uint8_t)(Clampf(g_drive.brake, 0, 1) * 255);
+    }
+    if (!menus && RideSeatPad() && NowSeconds() - g_driveAt >= 0.15)
+    {
+        p.rt = (uint8_t)(Clampf(R.trigger, 0, 1) * 255);
+        p.lt = (uint8_t)(Clampf(L.trigger, 0, 1) * 255);
     }
     if (!menus) TerminalPad(&p);
     if (menus)
@@ -849,6 +1134,16 @@ static void FeedPad(const InputState& in, bool menus)
         if (R.squeeze > 0.6f) p.buttons |= PAD_RB;
         if (L.stickClick) p.buttons |= PAD_LS;
         if (R.stickClick) p.buttons |= PAD_RS;
+        if (g_tableHand.on)
+        {
+            double now = NowSeconds();
+            p.buttons &= (WORD)~(PAD_LB | PAD_RB); /* (a closed hand turns the globe: the bumpers only by a quick squeeze - the lab's first
+                                                    * frame of a grab went on as RB, and the difficulty went up) */
+            if (now < g_tableHand.tapUntil[0]) p.buttons |= PAD_LB;
+            if (now < g_tableHand.tapUntil[1]) p.buttons |= PAD_RB;
+            if (fabsf(g_tableHand.lx) + fabsf(g_tableHand.ly) > 0.04f) { p.lx = PadAxis(g_tableHand.lx); p.ly = PadAxis(g_tableHand.ly); }
+            if (R.trigger > 0.6f) p.buttons |= PAD_A;
+        }
         if (GameState() == HF_STATE_TITLE && GraphicsSettling(NowSeconds())) p.buttons = 0;
     }
     if (!menus) p.buttons |= PadButtons();
@@ -872,21 +1167,73 @@ static void CursorTo(HWND window, int x, int y)
     SendInput(1, &in, sizeof in);
 }
 
-/* The flat screen's width as xr.cpp is told it (cinema_width; the war table's console is smaller) */
+void LabCursorTo(int x, int y) { CursorTo(XrGameWindow(), x, y); } /* (lab: cursorabs) */
+void LabTurn(float degrees) { g_yaw = WrapRad(g_yaw + degrees * kDeg); LOG("lab: turned %.0f deg", (double)degrees); }
+
+/* lab: unitsnear <metres> - the main world's units within that of the game's camera's place: their resource, root place and
+ * scale, node count (the war table research: which is the hologram, where, how big) */
+void LabUnitsNear(float r)
+{
+    uintptr_t world = (uintptr_t)g_eng.mainWorld();
+    uint32_t count = 0;
+    uintptr_t units = 0;
+    void* cam = g_cameraRef ? g_eng.unitFromHandle(g_cameraRef) : NULL;
+    uintptr_t poses = cam ? UnitPoses((uintptr_t)cam) : 0;
+    float game[12];
+    if (!world || !poses || g_hf->read(poses, game, sizeof game) || g_hf->read(world + WORLD_UNITS, &count, 4) || g_hf->read(world + WORLD_UNITS + 8, &units, 8) ||
+        !units || count > 100000) { LOG("lab: unitsnear: no world or camera"); return; }
+    V3 at = {game[9], game[10], game[11]};
+    HfFn_UnitResourceName name = hf_fn_UnitResourceName(g_mod);
+    if (!name) name = (HfFn_UnitResourceName)(g_hf->module_base("helldivers2.exe", NULL) + 0x1FC120);
+    LOG("lab: unitsnear %.1f m of the game's camera at %.2f %.2f %.2f (facing %.2f %.2f %.2f); %u units", (double)r, (double)at.x, (double)at.y, (double)at.z,
+        (double)game[3], (double)game[4], (double)game[5], count);
+    int shown = 0;
+    for (uint32_t i = 0; i < count && shown < 80; i++)
+    {
+        uintptr_t unit = 0, table = 0, graph = 0, sg = 0, mats = 0;
+        uint32_t ref = 0;
+        int32_t nodes = 0;
+        float m[16];
+        if (g_hf->read(units + 8 * (uintptr_t)i, &unit, 8) || !unit || g_hf->read(unit + 8, &ref, 4) || !ref) continue;
+        if (g_hf->read(unit, &table, 8) || g_hf->read(table + 0xE8, &graph, 8) || !graph || !(sg = ((GraphFn)graph)(unit))) continue;
+        if (g_hf->read(sg + 0x28, &mats, 8) || !mats || g_hf->read(mats, m, 64)) continue;
+        g_hf->read(sg + 0x10, &nodes, 4);
+        V3 p = {m[12], m[13], m[14]};
+        if (Len(p - at) > r) continue;
+        float sx = Len({m[0], m[1], m[2]}), sy = Len({m[4], m[5], m[6]}), sz = Len({m[8], m[9], m[10]});
+        uint64_t res = name((uint32_t)ref);
+        LOG("lab: unit %08x %016llx at %.2f %.2f %.2f (%.2f m off), scale %.2f %.2f %.2f, cameras %d, nodes %d", ref, (unsigned long long)res, (double)p.x, (double)p.y,
+            (double)p.z, (double)Len(p - at), (double)sx, (double)sy, (double)sz, CameraCount(unit), nodes);
+        shown++;
+    }
+}
+
+/* The flat screen's width as xr.cpp is told it (cinema_width; the war table's sheet and the loading console are smaller) */
 static float g_cinemaW;
 static float CinemaWidth() { return g_cinemaW > 0 ? g_cinemaW : g_cfg.cinemaWidth; }
-static bool g_warTable; /* the war table in the ship: the eye on the Helldiver's own head, its screen a console (below) */
+static bool g_warTable; /* the war table in the ship: the eye on the Helldiver's own head, the game's cards a sheet over it (below) */
+/* ... the sheet: how far ahead of the eyes and below them it stands as the table opens, and its width (as a 16:9 screen's) */
+static float g_sheetAhead = 0.72f, g_sheetBelow = 0.38f, g_sheetWidth = 1.0f; /* (the 0.37 lab: the cards under the globe, on the table) */
+static bool g_sheetMoved;
+void LabSheet(float ahead, float below, float width)
+{
+    g_sheetAhead = ahead; g_sheetBelow = below; g_sheetWidth = width; g_sheetMoved = true;
+    LOG("lab: the war table's sheet %.2f m ahead, %.2f m below the eyes, %.2f wide", (double)ahead, (double)below, (double)width);
+}
+static bool g_sceneMode;    /* a scene of the game's own camera shown around you: nothing of the Helldiver's is written */
+static bool g_sceneAligned; /* ... your ahead turned to the scene camera's as it began */
 
 /* The flat screen stands cinema_distance in front of the head, level, facing it. */
+static void ScreenAhead(V3 hp, V3 fwd)
+{
+    V3 f = Norm({fwd.x, 0, fwd.z}, {0, 0, -1});
+    g_cinemaW = 0;
+    g_cinemaScreen = MakePose(QAxisAngle({0, 1, 0}, atan2f(-f.x, -f.z)), hp + f * g_cfg.cinemaDistance);
+    XrSetCinema(g_cinemaScreen, g_cfg.cinemaWidth);
+}
 static void EnterCinema(const InputState& in, const char* why)
 {
-    g_cinemaW = 0;
-    V3 hp = ToV(in.head.position);
-    V3 f = QRot(ToQ(in.head.orientation), {0, 0, -1});
-    f = Norm({f.x, 0, f.z}, {0, 0, -1});
-    float yaw = atan2f(-f.x, -f.z);
-    g_cinemaScreen = MakePose(QAxisAngle({0, 1, 0}, yaw), hp + f * g_cfg.cinemaDistance);
-    XrSetCinema(g_cinemaScreen, g_cfg.cinemaWidth);
+    ScreenAhead(ToV(in.head.position), QRot(ToQ(in.head.orientation), {0, 0, -1}));
     g_cinema = true;
     g_menuEye = g_lastAnchor;
     g_menuEyeOk = NowSeconds() - g_lastFirstPerson < 1.5;
@@ -906,6 +1253,17 @@ static void CinemaFollow(V3 hp, V3 headFwd, double now, float dt)
     if (comes) c = Lerp(c, to, 1 - expf(-dt * 5));
     if (Len(to - c) < 0.08f) { comes = false; lookedAt = now; }
     g_cinemaScreen = FacingEye(c, hp);
+    XrSetCinema(g_cinemaScreen, CinemaWidth());
+}
+
+/* While the game loads (the title, the launch, a world swapped in, the flight home) the mod's space is all around and the game's
+ * picture is a console below your eyes, not a cinema screen: it comes along as you turn well away. */
+static void ConsoleFollow(V3 hp, V3 headFwd, float dt, bool begin)
+{
+    static V3 ahead = {0, 0, -1};
+    V3 flat = Norm({headFwd.x, 0, headFwd.z}, ahead);
+    if (begin || Dot(flat, ahead) < 0.5f) ahead = begin ? flat : Norm(Lerp(ahead, flat, 1 - expf(-dt * 3)), flat);
+    g_cinemaScreen = FacingEye(hp + ahead * 0.95f + V3{0, -0.42f, 0}, hp);
     XrSetCinema(g_cinemaScreen, CinemaWidth());
 }
 
@@ -1106,8 +1464,8 @@ void LabWindowSize(int w, int h) { g_cfg.graphics = -1; g_cfg.windowWidth = w; g
  * left controller alone, and the headset showed the keys under the arm: the drawn arm's frame is the one that looked
  * right (0.13's map). Without the arm, the controller's: its grip's +X is the back of the left hand (OpenXR: away from
  * the palm), -Z runs through the fist, roughly along the forearm. */
-static V3 g_leftReach;       /* world: where the arm IK wanted the left hand (its wield node) this frame */
-static bool g_leftReachValid;
+static bool g_leftReachValid; /* the left arm was set this frame */
+float g_padAt[4] = {0.170f, 0.060f, 105, -0.021f};
 static float g_padMiss = -1; /* the last frame's: how far the drawn left hand fell short (m); -1 not on the drawn arm */
 static bool WristPad(const InputState& in, bool firstPerson, V3* c, V3* right, V3* up, V3* n)
 {
@@ -1115,25 +1473,39 @@ static bool WristPad(const InputState& in, bool firstPerson, V3* c, V3* right, V
     const HandState& L = in.hand[0];
     if (!L.valid) return false;
     Q gq = ToQ(L.grip.orientation);
-    V3 nn = QRot(gq, {1, 0, 0});
+    V3 nn = QRot(gq, {Lefty() ? 1.0f : -1.0f, 0, 0}); /* (out of the back of that hand, where a watch is: OpenXR's +X comes out of the left one's palm and goes into the right one's) */
     V3 along = QRot(gq, {0, 0, -1});
-    V3 centre = ToV(L.grip.position) + nn * 0.04f - Norm(along - nn * Dot(along, nn)) * 0.12f;
-    V3 elbowW, wristW, handW;
-    bool onArm = firstPerson && g_cfg.armIk && g_leftReachValid && BodyForearm(0, &elbowW, &wristW) && BodyAttachWorld(0, &handW, NULL);
-    V3 miss = onArm ? g_leftReach - handW : V3{0, 0, 0};
+    V3 centre = ToV(L.grip.position) + nn * 0.04f - Norm(along - nn * Dot(along, nn)) * 0.14f;
+    /* (how far the wrist itself fell short: up to 0.41 by the hand's wield node, which the game puts elsewhere while he carries something - 27 cm
+     * off with a shell - and the pad went as far: "when carrying ... the ui moves to an uncomfortable place") */
+    V3 elbowW, wristW, miss = {0, 0, 0};
+    bool onArm = firstPerson && g_cfg.armIk && g_leftReachValid && BodyForearm(ArmOf(0), &elbowW, &wristW) && BodyWristMiss(ArmOf(0), &miss);
     if (onArm && Len(miss) < 0.6f)
     {
         g_padMiss = Len(miss);
         V3 e = LocalPoint(elbowW + miss), w = LocalPoint(wristW + miss);
         along = Norm(w - e, along);
-        centre = Lerp(e, w, 0.72f); /* over the Helldiver's own wrist screen */
+        centre = w - along * 0.12f + Norm(nn - along * Dot(nn, along), nn) * 0.05f; /* (a plate 17.5 cm long, behind the wrist) */
+        /* On the armour's own screen (0.42): fixed to the forearm's bone, which turns with your hand now (body.cpp) */
+        M3 rot;
+        if (BodyForearmTurn(ArmOf(0), &rot)) /* (left-handed: the same place mirrored, on the inner side of the right forearm) */
+        {
+            V3 u = Norm(rot.r[2] - Norm(wristW - elbowW) * Dot(rot.r[2], Norm(wristW - elbowW))), s = Cross(Norm(wristW - elbowW), u);
+            float a = (g_padAt[2] + (Lefty() ? 35 : 0)) * kDeg, m = Lefty() ? -1.0f : 1.0f; /* (the right one's bone lies that much further round) */
+            nn = Norm(LocalDir(u * cosf(a) + s * (m * sinf(a))), nn);
+            e = LocalPoint(elbowW); /* (on the arm as drawn, wherever your own hand is) */
+            along = Norm(LocalPoint(wristW) - e, along);
+            static double nextLab;
+            if (LabActive() && NowSeconds() >= nextLab) { nextLab = NowSeconds() + 2; BodyLabDrift(); LOG("lab: pad: the drawn wrist %.1f cm short, the forearm %.1f cm, his size %.3f", (double)(Len(miss) * 100), (double)(Len(wristW - elbowW) * 100), (double)BodyShare()); }
+            centre = e + along * g_padAt[0] + nn * g_padAt[1] + Norm(Cross(nn, along)) * (m * g_padAt[3]);
+        }
     }
     else onArm = false;
     nn = Norm(nn - along * Dot(nn, along), nn);
     along = Norm(along - nn * Dot(along, nn), along);
-    *c = centre + nn * (onArm ? 0.035f : 0.0f); /* on the armour, not inside the arm */
-    *right = along;
-    *up = Norm(Cross(nn, along));
+    *c = centre;
+    *right = Lefty() ? -along : along; /* (it reads from the elbow to the hand on the left arm, the other way on the right one) */
+    *up = Norm(Cross(nn, *right));
     *n = nn;
     return true;
 }
@@ -1141,6 +1513,7 @@ static bool WristPad(const InputState& in, bool firstPerson, V3* c, V3* right, V
 /* ---- two hands on the weapon ---- */
 
 static bool g_twoHand;
+static V3 g_twoAt;           /* ... where the left one counts as being, in the gun's frame (grip.h LeftHandAt) */
 static bool g_leftItem;   /* the right hand's item drawn in the left hand (a grenade on X, a stratagem ball) */
 /* A stim pressed in by the left hand: the game's Helldiver takes it with the right, holding nothing else for its 0.9 s (the
  * held entity is none). While that lasts, what each hand holds is drawn in the other. */
@@ -1172,9 +1545,46 @@ static int g_surviveCount[2];
 static V3 g_behindAhead = {0, 0, -1}; /* a vehicle seen from behind: which way is ahead (local space, level) */
 static bool g_torsoMode, g_lowState;
 static float g_eyeLow; /* 0 standing .. 1 low, eased */
+/* As tall as you (0.42). How much taller than the game's Helldiver you are: HEIGHT's own number, or - automatic - your headset's height over
+ * your room's floor, the one you stand at: the highest it stays at for some seconds in all (stooping, sitting down and jumping do not
+ * count). Under 1.35 m you sit: then as the game has him. He grows to it, legs, back and arms (body.cpp BodySize). */
+static float g_lift;        /* metres, eased */
+static float g_tall;        /* you, standing: the eyes over the floor (0 not known yet) */
+static float g_floorY;      /* your floor, in the room's space */
+static void HowTall(const InputState& in)
+{
+    static float held[110]; /* seconds at each height, a centimetre each from 1.10 m */
+    static double last, nextLook;
+    static int logs;
+    double now = NowSeconds();
+    float dt = Clampf((float)(now - last), 0, 0.1f);
+    last = now;
+    if (in.floorKnown) g_floorY = in.floorY;
+    float tall = ToV(in.head.position).y - in.floorY;
+    if (in.floorKnown && tall > 1.10f && tall < 2.19f) held[(int)((tall - 1.10f) * 100)] += dt;
+    if (now >= nextLook)
+    {
+        nextLook = now + 1;
+        float best = 0;
+        for (int i = 109; i >= 0 && !best; i--)
+        {
+            float s = 0;
+            for (int k = i; k > i - 4 && k >= 0; k--) s += held[k];
+            if (s > 5) best = 1.10f + (float)(i - 1) * 0.01f;
+        }
+        if (best > 0 && fabsf(best - g_tall) > 0.015f && logs++ < 20) LOG("height: your eyes are %.2f m over your floor as you stand%s", (double)best, best < 1.35f ? " (sitting: the Helldiver's own height)" : "");
+        if (best > 0) g_tall = best;
+    }
+    float want = g_cfg.eyeLift;
+    if (g_cfg.heightAuto) want = g_tall > 1.35f && BodyHeadTall() > 1 ? Clampf(g_tall - BodyHeadTall() - g_cfg.eyeUp, -0.30f, 0.25f) : 0;
+    g_lift += (want - g_lift) * (1 - expf(-dt * 2.5f));
+    if (fabsf(want - g_lift) < 0.002f) g_lift = want;
+}
+static float Share() { float t = BodyHeadTall(); return t > 1 && BodyRestKnown() ? (t + g_lift) / t : 1; }
 static V3 EyeOffset(V3 flatFwdWorld)
 {
-    return flatFwdWorld * (g_cfg.eyeForward * (1 - g_eyeLow)) + V3{0, 0, g_cfg.eyeUp + g_cfg.eyeLift + (0.08f - g_cfg.eyeUp - g_cfg.eyeLift) * g_eyeLow};
+    float up = g_cfg.eyeUp + (BodyShare() == 1 ? g_lift : 0); /* (his head is up there itself, once he has grown) */
+    return flatFwdWorld * (g_cfg.eyeForward * (1 - g_eyeLow)) + V3{0, 0, up + (0.08f - up) * g_eyeLow};
 }
 static double g_statHeadZ, g_statEyeZ; /* stats: the head bone's height over the feet, the eye's (torso mode) */
 static int g_statEyeN;
@@ -1196,7 +1606,10 @@ static V3 EyeAnchor(V3 root, const M3& rootRot, V3 headBone, V3 flatFwdWorld)
     }
     g_eyeLow += ((g_lowState ? 1.0f : 0.0f) - g_eyeLow) * 0.12f;
     bool known = g_cfg.torsoFollow && g_cfg.armIk && BodyRestKnown(), wasTorso = g_torsoMode;
-    if (!known || g_warTable) g_torsoMode = false; /* (at the war table the game leans the Helldiver over it: the eye goes along) */
+    /* the torso's way needs the root upright: tipped over, or seated in something that leans (0.34's Pelican: "my camera fell
+     * to under the boots during takeoff"), the head's place in the root's own frame points anywhere - the head itself is used */
+    bool level = rootRot.r[2].z > 0.85f;
+    if (!known || g_warTable || !level) g_torsoMode = false; /* (at the war table the game leans the Helldiver over it: the eye goes along) */
     else if (g_torsoMode && rel.z < 0.8f) g_torsoMode = false;
     else if (!g_torsoMode && rel.z > 0.95f) g_torsoMode = true;
     V3 offset;
@@ -1206,6 +1619,18 @@ static V3 EyeAnchor(V3 root, const M3& rootRot, V3 headBone, V3 flatFwdWorld)
         V3 rest = BodyHeadRest();
         float z = g_relLocal.z, dz = relLocal.z - z, band = 0.06f;
         if (fabsf(dz) > band) z += (dz - (dz > 0 ? band : -band)) * 0.3f;
+        /* HEIGHT automatic: your own eyes' height, whatever his stance makes of his. In a mission he stands with his knees bent, his gun up, his head
+         * at 1.50 m of its 1.69 - every player was that much too small, and set HEIGHT 20 cm up for it. You crouching for real is your head's own
+         * way down (Lean); him crouching by the stick takes you down by as much as him (his head at 1.17). */
+        if (g_cfg.heightAuto && g_tall > 1.35f && !g_ride.what)
+        {
+            static float share = 1;
+            float a = relLocal.z / BodyShare(), up = Clampf((a - 1.24f) / 0.14f, 0, 1), want = g_physCrouch ? 1 : a / 1.5f + (1 - a / 1.5f) * up * up * (3 - 2 * up);
+            share += (want - share) * 0.12f;
+            z = (g_tall - g_cfg.eyeUp) * share;
+            g_relLocal = {rest.x, rest.y, Clampf(z, 0.6f, 2.2f)};
+        }
+        else
         g_relLocal = {rest.x, rest.y, Clampf(z, 0.6f, rest.z + 0.1f)};
         offset = VxM(g_relLocal, rootRot);
         g_relWorld = offset; /* a fall eases from here */
@@ -1242,6 +1667,8 @@ static V3 EyeAnchor(V3 root, const M3& rootRot, V3 headBone, V3 flatFwdWorld)
  * a head that looks around. A snap turn sets it at once. */
 static double g_useAt = -10;  /* Y last held: the game's camera goes with your view (what you look at is what is used) */
 static bool g_useAim;
+double g_labTakenUntil; /* lab: his hands taken till then (a valve's stand-in) */
+static bool g_handOut;        /* the free hand stretched out and closed (it uses what it reaches for) */
 static float g_chestYaw;
 static bool g_chestInit;
 static float ChestYaw(float headYaw)
@@ -1283,6 +1710,7 @@ static V3 Lean(V3 hp, V3 fwdLocal, bool firstPerson)
     V3 d = (hp - g_headCenter) * (g_cfg.positionScale / g_cfg.worldScale);
     /* with physical crouch the game crouches the body (and the eye with it): only small head bobs on top */
     float down = g_cfg.physicalCrouch ? -0.15f : -0.9f, up = g_cfg.physicalCrouch ? 0.15f : 0.3f;
+    if (g_cfg.heightAuto && g_tall > 1.35f && g_torsoMode) { d.y = hp.y - g_floorY - g_tall; down = -0.95f; up = 0.3f; } /* (your head's own height over your floor, one to one) */
     if (!firstPerson)
     {
         float horiz = sqrtf(d.x * d.x + d.z * d.z);
@@ -1324,7 +1752,8 @@ static void LearnSupport()
     if (!s)
     {
         GunPoints gun;
-        if (!WeaponsGunPoints(&gun) || !gun.haveLeft) return;
+        WeaponsGunPoints(&gun); /* (a melee weapon has no muzzle, but may have the left hand's place) */
+        if (!gun.haveLeft) return;
         s = &g_support[g_supportNext++ % 16];
         *s = {g_heldResource, gun.left, MNormRows(gun.leftRot), false};
     }
@@ -1341,12 +1770,98 @@ static bool SupportPoint(V3 rGrip, V3 right, V3 fwd, V3 up, V3* at)
 {
     if (!g_supportNow) return false;
     const V3& p = g_supportNow->pos;
-    *at = rGrip + right * p.x + fwd * p.y + up * p.z;
+    *at = rGrip + right * (Lefty() ? -p.x : p.x) + fwd * p.y + up * p.z;
     return true;
 }
 
-/* The weapon's axes in local space: the right controller's ray, or with two hands from the right through the left - the
- * gun turned so its own left-hand place lies on that line (with the place not learnt yet: the line is the barrel). */
+/* the held weapon's frame from the right controller alone, local space: a gun along its ray, a melee weapon along its handle (grip.h) */
+static Q HeldFrame(const HandState& R);
+/* The controllers as the two hands: 1 the one with the gun, 0 the other (Lefty). The sticks stay where they are - walking on the left, turning on
+ * the right - unless they are to trade too; the menu button is on the left controller alone. */
+static bool Sample(InputState* in)
+{
+    if (!XrSample(in)) return false;
+    if (!Lefty()) return true;
+    HandState l = in->hand[0], r = in->hand[1];
+    in->hand[0] = r;
+    in->hand[1] = l;
+    if (g_cfg.gunHand == 1)
+    {
+        in->hand[0].stick = l.stick; in->hand[0].stickClick = l.stickClick;
+        in->hand[1].stick = r.stick; in->hand[1].stickClick = r.stickClick;
+    }
+    in->hand[0].menu = l.menu || r.menu;
+    in->hand[1].menu = false;
+    return true;
+}
+static InputState Physical(const InputState& in) /* (back as they are, for the game's menus: an Xbox pad's buttons have their places) */
+{
+    InputState o = in;
+    if (!Lefty()) return o;
+    o.hand[0] = in.hand[1]; o.hand[1] = in.hand[0];
+    if (g_cfg.gunHand == 1) { o.hand[0].stick = in.hand[0].stick; o.hand[0].stickClick = in.hand[0].stickClick; o.hand[1].stick = in.hand[1].stick; o.hand[1].stickClick = in.hand[1].stickClick; }
+    o.hand[0].menu = in.hand[0].menu; o.hand[1].menu = false;
+    return o;
+}
+static Q HeldFrame(const HandState& R)
+{
+    if (!R.valid) return QIdentity();
+    const HeldWeapon& held = WeaponsHeld();
+    return WeaponFrame(ToQ(R.grip.orientation), ToQ(R.aim.orientation), held.melee, held.tilt + (held.melee ? g_cfg.meleeTilt : g_cfg.weaponPitchDeg));
+}
+
+/* The weapon's axes in local space: that frame, with two hands turned so the left hand's place on it (g_twoAt) lies on the line
+ * between them. */
+/* A gun's weight (0.42). A controller weighs nothing, and a machine gun swung about like a pointer. The drawn gun - and its shots, which go
+ * where it points - comes after the hand as a thing with some weight does: at once when you move slowly, behind when you swing it, settling
+ * without swinging past. How much: the game's own ergonomics of each gun (a pistol about nothing, a heavy support weapon most), less with
+ * both hands on it. Its grip stays in your hand: only where it points has weight. A critically damped spring, about the hand. */
+static float g_weighMost, g_weighHeft; /* the most the gun was behind the hand since the last note, radians */
+static void Weigh(const InputState& in, V3* fwd, V3* up)
+{
+    static Q at;
+    static V3 spin;
+    static int64_t base;
+    static uint64_t of;
+    const HeldWeapon& held = WeaponsHeld();
+    if (!g_cfg.weaponWeight || held.melee || g_selection < 1 || g_selection > 3 || g_emptyHand || g_ride.what) { of = 0; return; }
+    V3 f = Norm(*fwd), u = Norm(*up - f * Dot(*up, f), {0, 1, 0}), r = Cross(f, u);
+    Q want = QFromAxes(r, u, -f);
+    if (of != g_heldResource) { of = g_heldResource; at = want; spin = {0, 0, 0}; base = in.predBase; return; }
+    if (in.predBase != base)
+    {
+        float dt = (float)((double)(in.predBase - base) * 1e-9), e = held.ergonomics;
+        base = in.predBase;
+        float heft = e > 0 ? Clampf((85 - e) / 70, 0, 1) : g_selection == 3 ? 0.8f : g_selection == 1 ? 0.35f : 0.05f;
+        if (g_selection == 2) heft *= 0.4f;
+        float k = (g_cfg.weaponWeight > 1 ? 70 - 60 * heft : 110 - 88 * heft) * (g_twoHand ? 1.6f : 1.0f); /* (0.43: slower, most of all the heavy ones - "slow movement helps with aim too") */
+        Q d = QMul(want, QConj(at));
+        if (d.w < 0) d = {-d.x, -d.y, -d.z, -d.w};
+        float a = 2 * acosf(Clampf(d.w, -1, 1));
+        if (!(dt > 0) || dt > 0.15f || a > 70 * kDeg) { at = want; spin = {0, 0, 0}; }
+        else
+        {
+            int n = (int)ceilf(dt * k / 0.35f);
+            n = n < 1 ? 1 : n > 40 ? 40 : n;
+            float h = dt / (float)n;
+            for (int i = 0; i < n; i++)
+            {
+                d = QMul(want, QConj(at));
+                if (d.w < 0) d = {-d.x, -d.y, -d.z, -d.w};
+                V3 v = {d.x, d.y, d.z};
+                float l = Len(v), angle = 2 * atan2f(l, d.w);
+                spin = spin + (v * (l > 1e-7f ? angle / l : 0) * (k * k) - spin * (2 * k)) * h;
+                float s = Len(spin);
+                if (s > 1e-6f) at = QNorm(QMul(QAxisAngle(spin, s * h), at));
+            }
+            g_weighHeft = heft;
+            g_weighMost = fmaxf(g_weighMost, acosf(Clampf(Dot(QRot(at, {0, 0, -1}), f), -1, 1)));
+        }
+    }
+    *fwd = QRot(at, {0, 0, -1});
+    *up = QRot(at, {0, 1, 0});
+}
+
 struct WeaponAxes { V3 fwd, up, right, rGrip, lGrip; };
 static WeaponAxes Weapon(const InputState& in)
 {
@@ -1355,19 +1870,15 @@ static WeaponAxes Weapon(const InputState& in)
     WeaponAxes w;
     w.rGrip = ToV(R.grip.position);
     w.lGrip = ToV(L.grip.position);
-    Q aimQ = R.valid ? QMul(ToQ(R.aim.orientation), QAxisAngle({1, 0, 0}, g_cfg.weaponPitchDeg * kDeg)) : QIdentity();
-    V3 fwd = QRot(aimQ, {0, 0, -1}), up = QRot(aimQ, {0, 1, 0});
-    if (g_twoHand && Len(w.lGrip - w.rGrip) > 0.12f)
+    Q frame = HeldFrame(R);
+    V3 fwd = QRot(frame, {0, 0, -1}), up = QRot(frame, {0, 1, 0});
+    if (g_twoHand)
     {
-        V3 right = Norm(Cross(fwd, up)), at;
-        if (SupportPoint({0, 0, 0}, right, fwd, up, &at) && Len(at) > 0.12f)
-        {
-            Q q = QFromTo(Norm(at), Norm(w.lGrip - w.rGrip));
-            fwd = QRot(q, fwd);
-            up = QRot(q, up);
-        }
-        else fwd = Norm(w.lGrip - w.rGrip);
+        Q q = TwoHandTurn(Norm(Cross(fwd, up)), fwd, up, g_twoAt, w.lGrip - w.rGrip);
+        fwd = QRot(q, fwd);
+        up = QRot(q, up);
     }
+    Weigh(in, &fwd, &up);
     w.fwd = fwd;
     w.up = Norm(up - fwd * Dot(up, fwd), {0, 1, 0});
     w.right = Norm(Cross(fwd, w.up));
@@ -1388,6 +1899,118 @@ static void EmptyHand(bool on, const char* why)
     static int logs;
     if (logs++ < 60) LOG("hands: the right one %s (%s)", on ? "empty: the gun out of sight" : "has the gun again", why);
 }
+/* ---- (0.44) RELOAD by hand ----
+ * The free hand closed at the hip (on the gun hand's other side) takes a magazine: the game's own reload starts, as with B, and the
+ * gun's magazine - its attach_mag joint, on 67 of the game's 128 guns - is drawn in that hand, out of the gun. Pushed back to its place
+ * under the gun it is in: a click in both hands, and the gun fires again (the trigger is held back until then; the game's reload runs
+ * all the while, so it is no slower than B). Let go of it anywhere else: it is dropped, none is in the gun, and the next one is at the
+ * hip. A gun without a magazine of that name shows nothing in the hand and takes it at the place under its grip. B still reloads. */
+enum { MAG_NONE, MAG_IN_HAND, MAG_DROPPED };
+static struct
+{
+    int state = MAG_NONE;
+    double since = 0;
+    uint32_t entity = 0, selection = 0, unit = 0;
+    int node = -1, parent = -1;
+    bool known = false;              /* a magazine joint to draw */
+    V3 rel{};                        /* its place in the gun's frame: where it goes in */
+    M3 relRot{};                     /* its rotation in the gun's frame */
+    float rest[15] = {};             /* its own local pose, put back after */
+    int restore = 0;                 /* frames left to put it back in */
+} g_mag;
+static bool MagHoldsFire() { return g_mag.state != MAG_NONE; }
+static void MagEnd(const char* why)
+{
+    if (g_mag.state == MAG_NONE) return;
+    LOG("reload by hand: %s (%.1f s)", why, NowSeconds() - g_mag.since);
+    g_mag.state = MAG_NONE;
+    g_mag.restore = g_mag.known ? 3 : 0;
+}
+/* the free hand closed at the hip (Tick) */
+static void MagTake(double now, bool melee)
+{
+    if (g_mag.state == MAG_IN_HAND || melee || g_selection < 1 || g_selection > 3 || !g_heldEntity || g_emptyHand || g_ride.what) return;
+    if (g_mag.state == MAG_DROPPED)
+    {
+        g_mag.state = MAG_IN_HAND;
+        g_mag.since = now;
+        XrHaptic(0, 0.5f, 0.05f);
+        LOG("reload by hand: another magazine taken from the hip");
+        return;
+    }
+    Ammo a;
+    if (WeaponsHeldAmmo(&a) && (a.spare <= 0 || (a.kind != AMMO_HEAT && a.capacity > 0 && a.rounds >= a.capacity)))
+    {
+        XrHaptic(0, 0.15f, 0.02f);
+        LOG("reload by hand: nothing taken - %s", a.spare <= 0 ? "no magazines left" : "the gun is full");
+        return;
+    }
+    GunPoints gp;
+    if (!WeaponsGunPoints(&gp) || !gp.haveRoot) return;
+    g_mag = {};
+    g_mag.state = MAG_IN_HAND;
+    g_mag.since = now;
+    g_mag.entity = g_heldEntity;
+    g_mag.selection = g_selection;
+    g_mag.rel = gp.haveMag ? gp.mag : V3{0, 0.06f, -0.12f}; /* (none named: the place under the grip, the slap's) */
+    g_mag.relRot = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    if (WeaponsMagNode(&g_mag.unit, &g_mag.node, &g_mag.parent))
+    {
+        const float* lp = g_eng.localPose(g_mag.unit, g_mag.node);
+        const float* wp = g_eng.worldPose(g_mag.unit, g_mag.node);
+        float w[16];
+        g_mag.known = lp && wp && !g_hf->read((uintptr_t)lp, g_mag.rest, sizeof g_mag.rest) && !g_hf->read((uintptr_t)wp, w, sizeof w);
+        if (g_mag.known)
+            g_mag.relRot = MNormRows(MMul(MNormRows({{{w[0], w[1], w[2]}, {w[4], w[5], w[6]}, {w[8], w[9], w[10]}}}), MT(gp.rot)));
+    }
+    InputTap(g_cfg.keyReload, 80);
+    XrHaptic(0, 0.5f, 0.05f);
+    LOG("reload by hand: a magazine taken from the hip%s; the game reloads, the trigger waits for it to go in (%.0f cm under the gun's root)",
+        g_mag.known ? ", drawn in the hand" : " (none drawn: the gun names no magazine)", (double)(Len(g_mag.rel) * 100));
+}
+/* the body pass, the free hand drawn (world): the magazine in it, or gone in */
+static const V3 kMagInHand = {0, 0.04f, 0.05f}; /* the magazine's top from the wrist, in the hand's frame (right, ahead, up) */
+static void MagPass(V3 hand, const M3& handRot)
+{
+    if (g_mag.restore > 0)
+    {
+        BodyGunNodeSet(g_mag.unit, g_mag.node, g_mag.rest);
+        if (--g_mag.restore == 0) BodyGunNodeSet(0, -1, NULL);
+        return;
+    }
+    if (g_mag.state == MAG_NONE) return;
+    GunPoints gp;
+    if (!WeaponsGunPoints(&gp) || !gp.haveRoot || gp.unit != g_mag.unit) return;
+    V3 well = gp.root + gp.rot.r[0] * g_mag.rel.x + gp.rot.r[1] * g_mag.rel.y + gp.rot.r[2] * g_mag.rel.z;
+    V3 top = hand + handRot.r[0] * kMagInHand.x + handRot.r[1] * kMagInHand.y + handRot.r[2] * kMagInHand.z;
+    static double labAt;
+    if (LabActive() && g_mag.state == MAG_IN_HAND && NowSeconds() - labAt > 0.5)
+    {
+        labAt = NowSeconds();
+        V3 go = LocalDir(well - top);
+        LOG("lab: reload by hand: the magazine %.1f cm from its place; to go %.3f %.3f %.3f (the hand's room)", (double)(Len(well - top) * 100), (double)go.x, (double)go.y, (double)go.z);
+    }
+    if (g_mag.state == MAG_IN_HAND && Len(top - well) < 0.09f)
+    {
+        XrHaptic(0, 0.8f, 0.06f);
+        XrHaptic(1, 0.6f, 0.06f);
+        MagEnd("the magazine pushed in");
+        return;
+    }
+    if (!g_mag.known) return;
+    float v[15];
+    if (g_mag.state == MAG_IN_HAND)
+    {
+        if (BodyGunNodePose(g_mag.unit, g_mag.node, g_mag.parent, top, MNormRows(MMul(g_mag.relRot, handRot)), 1, v)) BodyGunNodeSet(g_mag.unit, g_mag.node, v);
+    }
+    else
+    {
+        memcpy(v, g_mag.rest, sizeof v); /* dropped: none in the gun (drawn at its place, too small to see) */
+        v[12] = v[13] = v[14] = 0.001f;
+        BodyGunNodeSet(g_mag.unit, g_mag.node, v);
+    }
+}
+
 /* world: added to the right hand's target while it points, so its drawn fingertip lands on the pointer's tip. The hand
  * is placed as on the gun's grip and then turned to point, which left the fingertip anywhere up to a hand's length off
  * the pointer (the 0.15 test: "the right hand spawns way off"); the miss, measured on the drawn hand each frame, moves
@@ -1422,7 +2045,7 @@ static void SolveArms(const InputState& in, const M3& rootRot)
         M3 rot = {{WorldDir(w.right), WorldDir(w.fwd), WorldDir(w.up)}};
         g_wristTarget[1] = WorldPoint(w.rGrip) + (g_wantPoint ? g_pointFix : V3{0, 0, 0});
         g_wristTargetValid[1] = true;
-        BodySolveArm(1, g_wristTarget[1], rot, bodyRight, bodyFwd);
+        BodySolveArm(ArmOf(1), g_wristTarget[1], rot, bodyRight, bodyFwd);
     }
     if (L.valid && !RideOnWheel(0))
     {
@@ -1435,9 +2058,11 @@ static void SolveArms(const InputState& in, const M3& rootRot)
         {
             /* the gun's own left-hand joint, in the gun's frame as drawn */
             M3 gun = {{WorldDir(w.right), WorldDir(w.fwd), WorldDir(w.up)}};
-            const V3& p = g_supportNow->pos;
+            V3 p = g_supportNow->pos;
+            M3 lies = g_supportNow->rot;
+            if (Lefty()) { p.x = -p.x; lies = BodyMirrorWrist(lies); } /* (his right wrist, on the gun's other side) */
             lWorld = WorldPoint(w.rGrip) + gun.r[0] * p.x + gun.r[1] * p.y + gun.r[2] * p.z;
-            rot = MNormRows(MMul(g_supportNow->rot, gun));
+            rot = MNormRows(MMul(lies, gun));
         }
         else if (g_twoHand)
         {
@@ -1445,15 +2070,15 @@ static void SolveArms(const InputState& in, const M3& rootRot)
             lWorld = WorldPoint(lTarget);
             /* the palm turned up under the gun: held as the gun's frame, the hand closed round it as round a vertical
              * grip (a tester: "as if there were a foregrip") */
-            float r = g_cfg.supportRollDeg * kDeg;
+            float r = (Lefty() ? -g_cfg.supportRollDeg : g_cfg.supportRollDeg) * kDeg;
             V3 hr = w.right * cosf(r) + w.up * sinf(r), hu = w.up * cosf(r) - w.right * sinf(r);
             rot = {{WorldDir(hr), WorldDir(w.fwd), WorldDir(hu)}};
         }
         g_wristTarget[0] = lWorld;
         g_wristTargetValid[0] = true;
-        g_leftReach = g_wristTarget[0];
         g_leftReachValid = true;
-        BodySolveArm(0, g_wristTarget[0], rot, bodyRight, bodyFwd, onGun);
+        BodySolveArm(ArmOf(0), g_wristTarget[0], rot, bodyRight, bodyFwd, onGun);
+        MagPass(lWorld, rot);
         static double nextHandLog;
         static bool wasTwo;
         V3 wr;
@@ -1461,20 +2086,24 @@ static void SolveArms(const InputState& in, const M3& rootRot)
         {
             nextHandLog = NowSeconds() + 2;
             static int logs;
-            if (logs++ < 60 && BodyNodeWorld(g_avatar.arm[0][2], &wr, NULL))
+            if (logs++ < 60 && BodyNodeWorld(g_avatar.arm[ArmOf(0)][2], &wr, NULL))
                 LOG("hands: %s (%s); the left wrist %.1f cm from its target", g_twoHand ? "both on the gun" : "the left one off the gun",
                     onGun ? "its own left-hand place" : "the barrel's line", (double)(Len(wr - g_wristTarget[0]) * 100));
         }
         wasTwo = g_twoHand;
         bool stim = StimInLeft();
         bool toLeft = (g_leftItem || stim) && !g_twoHand;
+        if (Lefty()) toLeft = false; /* (what he holds in his right hand - a grenade, a ball - is there already, the other hand's) */
         if (toLeft || !g_emptyHand) BodyItemToLeft(toLeft, g_wristTarget[0], rot);
         M3 right = {{WorldDir(w.right), WorldDir(w.fwd), WorldDir(w.up)}};
-        BodyItemToRight(stim && R.valid && !g_twoHand, g_wristTarget[1], right);
+        BodyItemToRight(stim && R.valid && !g_twoHand && !Lefty(), g_wristTarget[1], right);
     }
+    /* left-handed: the game's Helldiver holds his gun in the right hand; it is drawn, and shoots, in the left */
+    if (Lefty() && R.valid && !g_leftItem && !g_emptyHand && !g_ride.what && g_selection >= 1 && g_selection <= 3 && g_heldEntity)
+        BodyItemToLeft(true, g_wristTarget[1], {{WorldDir(w.right) * (g_cfg.gunMirror ? -1.0f : 1.0f), WorldDir(w.fwd), WorldDir(w.up)}}); /* (mirrored: its magazine, bolt and sights as for the other hand) */
     if (g_emptyHand && R.valid && !g_leftItem && g_selection >= 1 && g_selection <= 3 && !StimInLeft())
         BodyItemToLeft(true, g_wristTarget[1] + V3{0, 0, -30}, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}});
-    if (R.valid && g_wantPoint) BodyPointRight(WorldDir(QRot(ToQ(R.aim.orientation), {0, 0, -1})));
+    if (R.valid && g_wantPoint && !Lefty()) BodyPointRight(WorldDir(QRot(ToQ(R.aim.orientation), {0, 0, -1})));
     BodyCaptureOverrides(); /* the engine's world step puts these back after the animation re-applies */
 }
 
@@ -1498,16 +2127,20 @@ static void TurnWithCar(V3 headFwdLocal)
     if (Dot(ahead, g_behindAhead) > 0.34f) awaySince = now;
     if (of != g_ride.unit || now - awaySince > 1) { g_behindAhead = ahead; of = g_ride.unit; awaySince = now; }
 }
+double g_bodyPassAt = -10;
 void BodyPass()
 {
     /* (WritesHeld too: the frame a world swaps in may reach here before Tick sees it and turns to the flat screen) */
-    if (!g_cfg.cameraOverride || !g_cfg.firstPerson || (g_cinema && !g_menuAround) || g_dropVr || !XrActive() || !g_avatar.unit || WritesHeld()) return;
+    if (!g_cfg.cameraOverride || !g_cfg.firstPerson || (g_cinema && !g_menuAround) || g_sceneMode || g_dropVr || !XrActive() || !g_avatar.unit || WritesHeld()) return;
     double t0 = NowSeconds();
     InputState in;
-    if (!XrSample(&in) || !BodyUpdate()) return;
+    if (!Sample(&in) || !BodyUpdate()) return;
+    HowTall(in);
+    BodySize(g_ride.what ? 1 : Share());
     /* the render step this frame uses the same sample: the camera and the arms from one moment (and one prediction) */
     g_passIn = in;
     g_passInValid = true;
+    g_bodyPassAt = NowSeconds();
     V3 root, headBone;
     M3 rootRot;
     if (!BodyNodeWorld(0, &root, &rootRot) || g_avatar.head < 0 || !BodyNodeWorld(g_avatar.head, &headBone, NULL)) return;
@@ -1536,21 +2169,22 @@ void BodyPass()
     for (int h = 0; h < 2; h++)
     {
         V3 e;
-        g_wristTargetValid[h] = g_wristTargetValid[h] && BodyForearm(h, &e, &g_wristTarget[h]);
+        g_wristTargetValid[h] = g_wristTargetValid[h] && BodyForearm(ArmOf(h), &e, &g_wristTarget[h]);
     }
     g_passValid = true;
+    if (LabActive()) BodyLabKeep();
     g_passRuns++;
     g_passMs += (NowSeconds() - t0) * 1000.0;
 }
 
 /* After the scene update (at the render step): how far the wrists are from where the body pass put them. Near zero:
- * the bones the renderer gets are ours. Far: something after the pass (the animation again) moved them back. */
+ * the bones the renderer gets are ours. Far: something after the pass moved them - the game's physics in a ragdoll. */
 static void CheckArmsSurvived()
 {
     for (int h = 0; h < 2; h++)
     {
         V3 e, w;
-        if (!g_wristTargetValid[h] || !BodyForearm(h, &e, &w)) continue;
+        if (!g_wristTargetValid[h] || !BodyForearm(ArmOf(h), &e, &w)) continue;
         g_survive[h] += Len(w - g_wristTarget[h]);
         g_surviveCount[h]++;
         g_wristTargetValid[h] = false;
@@ -1603,15 +2237,91 @@ static bool AgainstBody(V3 hand, V3 head, V3 flatFwd)
 }
 
 uint32_t g_hudParts;
+/* Part of the Helldiver itself (world): within 15 cm of its head, its arms (shoulder - elbow - wrist), its middle (the feet
+ * up to the head) or the held gun (its root to its muzzle). The depth probe sees all of these close to the eye too - the 0.34.1
+ * lab: "a surface" 4 cm off with the head low, its own helmet and shoulders. */
+static float SegmentDistance(V3 p, V3 a, V3 b)
+{
+    V3 ab = b - a;
+    float t = Clampf(Dot(p - a, ab) / fmaxf(Dot(ab, ab), 1e-6f), 0, 1);
+    return Len(p - (a + ab * t));
+}
+static bool OwnBody(V3 p)
+{
+    V3 root, head;
+    if (!BodyNodeWorld(0, &root, NULL)) return false;
+    bool haveHead = g_avatar.head >= 0 && BodyNodeWorld(g_avatar.head, &head, NULL);
+    if (haveHead && (Len(p - head) < 0.15f || SegmentDistance(p, root, head) < 0.22f)) return true;
+    for (int h = 0; h < 2; h++)
+    {
+        V3 j[3];
+        bool ok = true;
+        for (int k = 0; k < 3 && ok; k++) ok = g_avatar.arm[h][k] >= 0 && BodyNodeWorld(g_avatar.arm[h][k], &j[k], NULL);
+        if (ok && (SegmentDistance(p, j[0], j[1]) < 0.15f || SegmentDistance(p, j[1], j[2]) < 0.15f)) return true;
+    }
+    GunPoints gun;
+    if (WeaponsGunPoints(&gun) && gun.haveRoot)
+    {
+        V3 tip = gun.haveMuzzle ? gun.muzzle : gun.root + gun.fwd * 0.8f;
+        if (SegmentDistance(p, gun.root, tip) < 0.15f) return true;
+    }
+    return false;
+}
+
+/* The eye in a model (0.34.1, 0.35.1). The game's depth (stereo.cpp's probe, three frames late) says how much of the middle
+ * of the view lies within 9 cm of the eye, within 5 cm, and the nearest. Half of it and a quarter, its nearest point not of the Helldiver
+ * itself (OwnBody): the face is against something - where it touched, how near it was and which way the head went are kept.
+ * The near plane (4 cm) then cuts that surface away as the head goes on, and the probe sees past it: the head having gone on
+ * past the surface, it is in the model - dark, until it is back out (behind where it touched), 80 cm away, or 5 s on. Without
+ * DLSS there is no probe: never. */
+volatile LONG g_probeLogs; /* lab ("probe"): the next readings to the log */
+static bool UpdateThrough(double now, V3 eye, V3 fwd)
+{
+    static bool through, pressed;
+    static V3 at, way;
+    static float depth;
+    static double touchedAt = -10, freshAt = -10;
+    static int logs;
+    float cover, veryNear, nearest;
+    if (StereoProbeRead(&cover, &veryNear, &nearest))
+    {
+        freshAt = now;
+        if (g_probeLogs > 0 && InterlockedDecrement(&g_probeLogs) >= 0)
+            LOG("lab: probe: %.0f%% within 9 cm, %.0f%% within 5 cm, the nearest %.2f m", (double)(cover * 100), (double)(veryNear * 100), (double)nearest);
+        bool was = pressed;
+        /* (half the middle within 9 cm and a quarter within 5: a solid face against it, not grass blades or a twig) */
+        bool close = cover > 0.5f && veryNear > 0.25f;
+        bool own = close && OwnBody(eye + fwd * nearest);
+        pressed = close && !own;
+        if (pressed) { at = eye; way = fwd; depth = nearest; touchedAt = now; }
+        if (pressed != was && logs++ < 60) LOG("eye: %s (%.0f%% of the view's middle within 9 cm, the nearest %.1f cm)", pressed ? "against a surface" : "off the surface", (double)(cover * 100), (double)(fminf(nearest, 9.99f) * 100));
+        if (!through && !pressed && !own && now - touchedAt < 0.8 && Dot(eye - at, way) > fmaxf(depth - 0.04f, 0.0f) + 0.01f)
+        {
+            through = true;
+            if (logs++ < 60) LOG("eye: in a model (%.1f cm past where it touched, %.1f cm off then): dark", (double)(Dot(eye - at, way) * 100), (double)(depth * 100));
+        }
+    }
+    if (through && (Dot(eye - at, way) < 0 || Len(eye - at) > 0.8f || now - touchedAt > 5 || now - freshAt > 1))
+    {
+        through = false;
+        touchedAt = -10; /* (a new touch first: 0.36 went in and out again each frame, the eye still past) */
+        if (logs++ < 60) LOG("eye: out of the model again");
+    }
+    return through;
+}
+
 void Tick()
 {
     double tickStart = NowSeconds();
+    g_tickNo++;
     g_hudParts = 0;
     EyesIdle(); /* one picture this frame, unless play says both eyes below */
+    NetBodySend(NowSeconds() - g_bodyPassAt < 0.15 && GameState() == HF_STATE_MISSION); /* (teammates: how this body lies, as the pass made it) */
     BodyClearOverrides(); /* this frame's world matrices are made; the next body pass captures afresh */
     GameKeys();
     LabPoll();
     InputUpdate();
+    XrPresentWatch(NowSeconds());
     static double lastTick;
     double now0 = NowSeconds(), dt = lastTick > 0 ? now0 - lastTick : 1.0 / 60;
     lastTick = now0;
@@ -1645,9 +2355,10 @@ void Tick()
     }
     InputState in;
     if (g_passInValid) in = g_passIn;
-    else if (!XrSample(&in)) return;
+    else if (!Sample(&in)) return;
     g_passInValid = false;
     NoteMatchSize(in);
+    if (!g_reachKnown) { Span s[2]; EyeReach(in, s); }
     static double sandboxNote;
     if (now0 >= sandboxNote && InputSandboxed()) { Notice("no controls: sandbox on", "HellForge settings: sandbox off"); sandboxNote = now0 + 10; }
     NoticeFrame(in, now0);
@@ -1702,6 +2413,7 @@ void Tick()
 
     HandState& L = in.hand[0];
     HandState& R = in.hand[1];
+    SticksAsMenu(in, now0);
 
     /* cinema (menus as a flat screen): the game's own menu state (MenuStates: the open presenter, 0 when none - the war
      * table 15, the loadout 14, the game menu 1, the armory...), the title and the mission preparation, the hellpod
@@ -1762,11 +2474,13 @@ void Tick()
     bool down = LocalIsDown();
     bool hellpod = state == HF_STATE_MISSION && (inPod || down);
     /* Carried off: out of the hellpod, the Helldiver faster than 30 m/s for 0.4 s - the extraction's Pelican flying away.
-     * The flat screen from there until the mission ends, the Helldiver's bones and the game camera left alone: 0.20's test
-     * crashed the game 40 ms into the extraction's cutscene, the mod still setting both as the cutscene took them over (the
-     * same crash in the game's renderer as the ship's intro gave 0.11-0.17 when the mod did that). Slower than 8 m/s (a
-     * run) for 4 s, it was something else: VR again. */
+     * From there until the mission ends the Helldiver's bones and the game camera are left alone: 0.20's test crashed the
+     * game 40 ms into the extraction's cutscene, the mod still setting both as the cutscene took them over (the same crash in
+     * the game's renderer as the ship's intro gave 0.11-0.17 when the mod did that). Seen around you from the game's camera
+     * (0.35, below). Slower than 8 m/s (a run) for 4 s in the same world, it was something else: VR again - not in the world
+     * the extraction's film swaps in (0.34.1 took the Helldiver standing in it for "on foot again"). */
     static bool carried;
+    static uintptr_t carriedIn; /* the world it was carried off in */
     {
         static double fastSince = -1, slowSince = -1;
         float speed = rootSpeed;
@@ -1778,11 +2492,12 @@ void Tick()
             else if (now0 - fastSince > 0.4)
             {
                 carried = true;
+                carriedIn = world;
                 slowSince = -1;
-                LOG("player: carried off at %.0f m/s (the Pelican leaving): the flat screen until the mission ends", (double)speed);
+                LOG("player: carried off at %.0f m/s (the Pelican leaving): seen from the game's camera until the mission ends", (double)speed);
             }
         }
-        else if (haveAvatar)
+        else if (haveAvatar && world == carriedIn)
         {
             if (speed > 8) slowSince = -1;
             else if (slowSince < 0) slowSince = now0;
@@ -1792,8 +2507,10 @@ void Tick()
     /* the drop in VR (drop_3d), looked around from where the game's own camera is: the hellpod's fall and its landing.
      * The title and the launch before a mission stay on the flat screen: both are the game's films - the title the 0.17
      * lab saw unmoved by a 40 degree head turn, the launch the 0.17 test saw stuck to the view, its camera never set (the
-     * field of view read back the mod's own 104 degrees). The time down after a death stays on the flat screen too. */
-    bool drop3d = g_cfg.drop3d && hellpod && !down;
+     * field of view read back the mod's own 104 degrees). The time down after a death too, since 0.34 (down_3d): seen
+     * from the game's own camera, over your fallen Helldiver, in VR - not a floating screen (the user: "same when dying,
+     * it could be shown in 3rd person instead of floating window"). */
+    bool drop3d = g_cfg.drop3d && hellpod && (!down || g_cfg.down3d);
     bool stateMenu = !drop3d && (state == HF_STATE_TITLE || state == HF_STATE_PREPARE_MISSION || hellpod);
     /* the flat screen whatever cinema_auto says: nothing may be written into the game then (WritesHeld, carried off) */
     bool held = now0 < g_cameraHoldUntil;
@@ -1823,11 +2540,115 @@ void Tick()
         InputHold(g_cfg.keySprint, false);
         if (menuInput != 1) InputTap(g_cfg.keyMenu, 80); /* the virtual pad's START does it otherwise */
     }
+    /* Scenes (0.34.1): the game draws its main world through a camera of its own - the destroyer's jump between planets,
+     * the launch, the glide back to the ship, the Pelican flying off. The game's real world is shown around you from that
+     * camera's place, turned with your head (eyes.cpp draws the second camera with it), not as a flat picture (the user:
+     * "the game already has HD assets that look phenomenal ... why can't that be present during the travel screen or the
+     * hellpod falling screen"). */
+    /* (the VR camera's own object known before any scene is judged - only read, twice a second while unknown: the 0.35.1 lab
+     * started with it unknown, took the VR camera itself for a camera of the game's own after the ship's arrival, and stayed in
+     * that "scene" for good - no play, Y did nothing) */
+    if (!g_cameraObj && !held) FindCameraQuietly(cameraUnit, now0);
+    float scenePose[16];
+    bool sceneMainViewport = false;
+    void* sceneWorld = NULL;
+    uintptr_t sceneCam = g_cfg.scenes360 ? EyesSceneCamera(scenePose, &sceneMainViewport, &sceneWorld) : 0;
+    /* (0.42) where that camera stands now, its world updated for this frame - not where the last picture was drawn from, a frame ago. The
+     * ship and its camera fly at a hundred metres a second and more: the eye a frame behind, the ship stood as much further ahead as that
+     * frame had taken, another way each frame - the loading scenes shook with every uneven frame ("janky sometimes") */
+    if (sceneCam)
+    {
+        float now[16];
+        if (CameraWorldPose(sceneCam, now) && Len({now[4], now[5], now[6]}) > 0.5f && Len(V3{now[12] - scenePose[12], now[13] - scenePose[13], now[14] - scenePose[14]}) < 500) memcpy(scenePose, now, sizeof now);
+        EyesSceneUsed(scenePose);
+    }
+    /* (0.35: under a menu of its own too - the mission's summary over the extraction's film, its screen in front of you - but
+     * not the loadout's or the war table's, which have their own views, nor the game menu's: its options make the game's
+     * textures anew without a word. Not on the title: there the game shows flat pictures - the Ministry of Truth's notice, its
+     * logo - over an empty dark world, the 0.35 lab saw.) */
+    bool menuUp = presenterKnown && presenter != 0;
+    bool sceneWanted = sceneCam && !g_manualCinema && !(menuUp && (presenter == 1 || presenter == 14 || presenter == 15)) && !drop3d && GraphicsTwoEyes() &&
+        (state == HF_STATE_SHIP || state == HF_STATE_MISSION || state == HF_STATE_PREPARE_SHIP || state == HF_STATE_PREPARE_MISSION);
+    /* Films through the game's own camera (0.35). The bridge after READY UP, the walk into the pod, the Pelican lifting off: the
+     * game moves the camera the mod steers in play through them, so eyes.cpp sees no camera of its own there - and 0.34.1 showed
+     * them in first person, from the Helldiver's head in the pod, or as a flat screen. Now the world is around you from where
+     * that camera is, turned with your head, as the scenes above (the user, of 0.34.1: "after ready to go ... just leave the view
+     * of the starship like in the default game, but 360 view, not floating window"; "when the pelican lifts off, show the 360
+     * whole surroundings"):
+     *   board     Y at a hellpod: no menu opens at once (the war table's and the armory's open within 50 ms), and the game walks
+     *             the Helldiver in on its own - 30 cm along the floor, the stick still (not a turn: the body follows your head's
+     *             turns too) - until the loadout opens (6 s at most);
+     *             first person broke the body there (the user: "is okay if the camera follows the animation for that")
+     *   ready     the loadout closed on the ship, until the launch's world comes (walking ends it - the stick pushed and the
+     *             Helldiver 0.8 m along the floor from the pod: the loadout left with B)
+     *   carried   the Pelican's flight, until its world goes (in the extraction's film after it: that film's own camera, a
+     *             scene, or the console as before)
+     *   summary   the mission's summary (23) in the mission's world - over your fallen Helldiver when it failed: the world
+     *             around you from the game's camera, the summary's screen before you (0.35 had it a flat screen in the dark)
+     * (0.35-0.36 also took the ship's arrival as the game starts for one - the game's camera far from the Helldiver - and the
+     * user had rather arrive as the Helldiver: "it was better before, just arriving as the helldiver directly".) */
+    enum { FILM_NONE, FILM_CARRIED, FILM_READY, FILM_SUMMARY, FILM_BOARD };
+    int film = FILM_NONE;
+    {
+        static double readyAt = -10, pushedSince = -1, boardArmAt = -10, boardAt = -10;
+        static V3 readyFrom, boardFrom;
+        static uint32_t before;
+        static bool yBefore;
+        static int logs;
+        if (presenterKnown)
+        {
+            if (before == 14 && presenter == 0 && state == HF_STATE_SHIP)
+            {
+                readyAt = now0;
+                readyFrom = avatarRoot;
+                if (logs++ < 40) LOG("film: the loadout closed on the ship: the pod and its drop from the game's camera, around you");
+            }
+            before = presenter;
+        }
+        bool pushed = L.stick.x * L.stick.x + L.stick.y * L.stick.y > 0.36f;
+        pushedSince = !pushed ? -1 : pushedSince < 0 ? now0 : pushedSince;
+        V3 walked = avatarRoot - readyFrom;
+        bool walks = pushedSince >= 0 && now0 - pushedSince > 0.3 && haveAvatar && walked.x * walked.x + walked.y * walked.y > 0.8f * 0.8f;
+        if (readyAt > 0 && (state != HF_STATE_SHIP || menuUp || walks || now0 - readyAt > 25))
+        {
+            if (logs++ < 40) LOG("film: the pod's view over (%s)", state != HF_STATE_SHIP ? "the launch" : menuUp ? "a menu" : walks ? "you walk" : "25 s");
+            readyAt = -10;
+        }
+        /* boarding a hellpod */
+        V3 rootNow;
+        bool rootOk = haveAvatar && BodyNodeWorld(0, &rootNow, NULL);
+        bool yNow = L.button2;
+        if (state == HF_STATE_SHIP && !menuUp && !g_cinema && rootOk && yNow && !yBefore && boardAt < 0)
+        {
+            boardArmAt = now0;
+            boardFrom = rootNow;
+        }
+        yBefore = yNow;
+        if (boardArmAt > 0 && boardAt < 0)
+        {
+            V3 moved = rootNow - boardFrom;
+            if (state != HF_STATE_SHIP || menuUp || pushed || !rootOk || now0 - boardArmAt > 2.0) boardArmAt = -10;
+            else if (moved.x * moved.x + moved.y * moved.y > 0.3f * 0.3f)
+            {
+                boardAt = now0;
+                if (logs++ < 40) LOG("film: the game walks the Helldiver on its own after Y (%.2f m): from the game's camera, around you", (double)Len({moved.x, moved.y, 0}));
+            }
+        }
+        if (boardAt > 0 && (state != HF_STATE_SHIP || menuUp || (pushedSince >= 0 && now0 - pushedSince > 0.5) || now0 - boardAt > 6))
+        {
+            if (logs++ < 40) LOG("film: the walk-in's view over (%s)", menuUp ? "a menu: the loadout" : state != HF_STATE_SHIP ? "the state changed" : pushedSince >= 0 ? "you walk" : "6 s");
+            boardAt = boardArmAt = -10;
+        }
+        bool summary = menuUp && presenter == 23 && state == HF_STATE_MISSION && !sceneCam;
+        if (g_cfg.scenes360 && !g_manualCinema && GraphicsTwoEyes())
+            film = summary ? FILM_SUMMARY : drop3d ? FILM_NONE : carried && state == HF_STATE_MISSION && world == carriedIn ? FILM_CARRIED : readyAt > 0 ? FILM_READY :
+                boardAt > 0 ? FILM_BOARD : FILM_NONE;
+    }
     {
         static double unwantedSince = -1;
         /* (the stratagem list the controllers hold open is not a menu to leave VR for) */
         bool menuOpen = presenterKnown && presenter != 0 && !StratOpen();
-        bool want = g_manualCinema || held || carried || (g_cfg.cinemaAuto && (stateMenu || menuOpen));
+        bool want = g_manualCinema || held || carried || sceneWanted || film || (g_cfg.cinemaAuto && (stateMenu || menuOpen));
         g_menuMode = presenterKnown && presenter != 0;
         if (want)
         {
@@ -1839,6 +2660,8 @@ void Tick()
                 else if (held) snprintf(why, sizeof why, "the game's worlds swap: 2 s without writes into it");
                 else if (carried) snprintf(why, sizeof why, "carried off: the extraction");
                 else if (menuOpen) snprintf(why, sizeof why, "a menu: presenter %u", presenter);
+                else if (sceneWanted) snprintf(why, sizeof why, "a scene of the game's own camera, shown around you");
+                else if (film) snprintf(why, sizeof why, "a film through the game's camera, shown around you from its place");
                 else snprintf(why, sizeof why, "%s", state == HF_STATE_TITLE ? "the title screen" : hellpod ? "until the Helldiver lands: the hellpod, or down and the reinforcement"
                     : "the mission preparation");
                 EnterCinema(in, why);
@@ -1883,11 +2706,16 @@ void Tick()
         ts.interact = L.button2 && !yBefore;
         ts.stickPushed = sqrtf(L.stick.x * L.stick.x + L.stick.y * L.stick.y) > 0.5f;
         ts.root = avatarRoot;
+        static bool outBefore;
+        ts.used = ts.interact || (g_handOut && !outBefore);
+        outBefore = g_handOut;
+        ts.handsTaken = (g_selection >= 1 && g_selection <= 4 && !g_heldEntity && !g_ride.what) || (LabActive() && NowSeconds() < g_labTakenUntil);
         TerminalUpdate(ts);
         yBefore = L.button2;
     }
     TerminalFrame(in, now0);
     g_canEmote = state == HF_STATE_MISSION && !hellpod && !down && haveAvatar && !g_ride.what && !StratOpen() && !TerminalActive();
+    if (!g_cinema) g_tableHand.on = g_tableHand.hold = false;
     if (menuInput == 1) FeedPad(in, g_cinema);
     else if (TerminalActive())
     {
@@ -1921,12 +2749,12 @@ void Tick()
         static uint32_t which; /* (its last moment, closing, is still the same menu's) */
         if (presenter) which = presenter;
         bool inWorld = (g_cfg.menuVr > 1 || (g_cfg.menuVr && which != 1)) && g_cfg.firstPerson && in.eyesValid && haveAvatar && !g_manualCinema && !held && !carried && !stateMenu && !hellpod &&
-            (state == HF_STATE_SHIP || state == HF_STATE_MISSION) && g_cameraObj && GraphicsRtx() && !GraphicsBusy();
+            (state == HF_STATE_SHIP || state == HF_STATE_MISSION) && g_cameraObj && GraphicsTwoEyes() && !GraphicsBusy();
         if (inWorld && !g_menuEyeOk && g_avatar.head >= 0 && BodyNodeWorld(g_avatar.head, &g_menuEye, NULL))
         {
             /* (a menu that was up before any play: from the head bone) */
             V3 ahead = WorldDir(headFwdLocal);
-            g_menuEye = g_menuEye + Norm({ahead.x, ahead.y, 0}, {1, 0, 0}) * g_cfg.eyeForward + V3{0, 0, g_cfg.eyeUp + g_cfg.eyeLift};
+            g_menuEye = g_menuEye + Norm({ahead.x, ahead.y, 0}, {1, 0, 0}) * g_cfg.eyeForward + V3{0, 0, g_cfg.eyeUp + (BodyShare() == 1 ? g_lift : 0)};
             g_menuEyeOk = true;
         }
         memcpy(g_game, game, sizeof g_game);
@@ -1934,52 +2762,188 @@ void Tick()
         g_cameraUnit = cameraUnit;
         uint32_t unit = 0;
         uintptr_t camera = 0;
-        bool around = EyesFrame((void*)world, inWorld && g_menuEyeOk, false, &unit, &camera);
+        bool sceneAround = sceneWanted && !held && in.eyesValid && !GraphicsBusy();
+        /* a film through the game's own camera: drawn with that camera's object - found here, only read, where play has not yet */
+        uintptr_t filmCam = 0;
+        if (film && !sceneAround && !held && in.eyesValid && !GraphicsBusy() && Len(gamePos) > 0.01f)
+        {
+            FindCameraQuietly(cameraUnit, now0);
+            filmCam = GameVrCameraObject();
+        }
+        bool filmAround = filmCam != 0, sceneNow = sceneAround || filmAround;
+        /* (the title: the VR camera's object not found yet, nor its type, which the second camera's is told by - the scene's own
+         * camera is one of the kind) */
+        if (!g_cameraTag && (sceneAround || filmAround)) g_hf->read(sceneAround ? sceneCam : filmCam, &g_cameraTag, 4);
+        /* where the game's picture is drawn from: its camera's own node (as the renderer has it), else its unit's root */
+        V3 viewAt = gamePos, viewFwd = gameForward, viewRight = {game[0], game[1], game[2]}, viewUp = {game[6], game[7], game[8]};
+        {
+            float cm[16];
+            uintptr_t co = GameVrCameraObject();
+            if (co && CameraWorldPose(co, cm) && Len({cm[4], cm[5], cm[6]}) > 0.5f)
+            {
+                viewAt = {cm[12], cm[13], cm[14]};
+                viewFwd = Norm({cm[4], cm[5], cm[6]}, gameForward);
+                viewRight = Norm({cm[0], cm[1], cm[2]}, viewRight);
+                viewUp = Norm({cm[8], cm[9], cm[10]}, viewUp);
+            }
+        }
+        /* (a scene in a world of its own - the jump between planets - has its second camera made in that world) */
+        void* drawWorld = sceneAround && sceneWorld ? sceneWorld : (void*)world;
+        bool around = EyesFrame(drawWorld, (inWorld && g_menuEyeOk) || sceneNow, false, &unit, &camera);
+        EyesSceneWant(sceneNow, sceneAround ? sceneCam : filmCam);
+        {
+            static int kind; /* 1 a scene's camera, 2 a film's (a new kind: faced anew) */
+            int now = sceneAround ? 1 : filmAround ? 2 : 0;
+            if (now != kind)
+            {
+                LOG("scene: %s", now == 1 ? "the game's own camera draws its world: shown around you from its place" : now == 2 ?
+                    "a film through the game's camera: shown around you from its place" : "over: the mod's own view again");
+                g_sceneAligned = false;
+                kind = now;
+            }
+            g_sceneMode = sceneNow;
+        }
         if (around)
         {
-            if (g_passValid) g_menuEye = g_passAnchor;
-            g_eye = g_menuEye + Lean(hp, headFwdLocal, true);
+            /* The hellpod's loadout (14): the eye where the game's own camera is - outside the pod, as the flat game shows it -
+             * not on the Helldiver's head inside it (the user: "inside the hellpod is not a nice view, show the default ship
+             * view instead"). Walking to the pod stays first person. */
+            static bool podView;
+            bool pod = which == 14 && Len(gamePos) > 0.01f && !sceneNow;
+            if (pod && !podView) LOG("loadout: the eye at the game's own camera, outside the hellpod");
+            if (!pod && podView && g_passValid) LOG("loadout: the eye on the Helldiver's head again");
+            bool wasPod = podView;
+            podView = pod;
+            if (pod) g_menuEye = gamePos;
+            else if (g_passValid && !sceneNow) g_menuEye = g_passAnchor;
+            if (sceneAround)
+            {
+                /* the scene camera's place (its pose: rows right, forward, up, then the place); your ahead turned to where it
+                 * looks as the scene begins, and yours from then on: its own turns never turn you */
+                V3 at = {scenePose[12], scenePose[13], scenePose[14]}, ahead = Norm({scenePose[4], scenePose[5], 0}, {1, 0, 0});
+                if (!g_sceneAligned)
+                {
+                    V3 b = B(headFwdLocal);
+                    g_yaw = WrapRad(atan2f(ahead.y, ahead.x) - atan2f(b.y, b.x));
+                    g_sceneAligned = true;
+                    LOG("scene: from %.1f %.1f %.1f, facing %.0f deg as it looks (camera %p, %s viewport)", (double)at.x, (double)at.y, (double)at.z,
+                        (double)(atan2f(ahead.y, ahead.x) / kDeg), (void*)sceneCam, sceneMainViewport ? "the main" : "another");
+                }
+                g_menuEye = at;
+            }
+            else if (filmAround)
+            {
+                /* the game's camera's place; your ahead turned to where it looks as the film begins and at each of its cuts (more
+                 * than 4 m or 45 degrees in one frame) - its own turns in between never turn you */
+                V3 ahead = Norm({viewFwd.x, viewFwd.y, 0}, {1, 0, 0});
+                float look = atan2f(ahead.y, ahead.x);
+                static V3 lastAt;
+                static float lastLook;
+                bool cut = g_sceneAligned && (Len(viewAt - lastAt) > 4 || fabsf(WrapRad(look - lastLook)) > 45 * kDeg);
+                if (!g_sceneAligned && wasPod) g_sceneAligned = true; /* (READY UP: the loadout's eye was there already, your ahead too) */
+                else if (!g_sceneAligned || cut)
+                {
+                    V3 b = B(headFwdLocal);
+                    g_yaw = WrapRad(look - atan2f(b.y, b.x));
+                    g_sceneAligned = true;
+                    static int logs;
+                    if (logs++ < 60)
+                        LOG("film: from %.1f %.1f %.1f, facing %.0f deg as the game's camera looks%s (%s)", (double)viewAt.x, (double)viewAt.y, (double)viewAt.z,
+                            (double)(look / kDeg), cut ? ", a cut" : "", film == FILM_CARRIED ? "the Pelican" : film == FILM_READY ? "the pod" : film == FILM_SUMMARY ?
+                            "the mission's summary" : "the walk into the pod");
+                }
+                lastAt = viewAt;
+                lastLook = look;
+                g_menuEye = viewAt;
+            }
+            g_eye = g_menuEye + Lean(hp, headFwdLocal, !sceneNow);
             g_head = hp;
             fov = HeadsetFov(in);
-            PlaceRightCamera(unit, camera, in.head, fov, g_cfg.nearClip);
+            /* one picture for both eyes: as far to either side as the outer one sees, up and down as both do */
+            Span s[2];
+            bool own = g_cfg.trimViews && EyeReach(in, s);
+            if (own) { s[0].l = s[0].r = fmaxf(fmaxf(s[0].l, s[0].r), fmaxf(s[1].l, s[1].r)); push.spans = true; push.span[0] = push.span[1] = s[0]; }
+            PlaceRightCamera(unit, camera, in.head, fov, g_cfg.nearClip, sceneAround ? sceneCam : filmCam, (uintptr_t)drawWorld, own ? s : NULL);
             push.both = true;
         }
         /* The war table: the real one stands in the ship, its globe a hologram over it - with the eye on the Helldiver's
          * own head as the game leans him over the table, it is right in front of you, with its rings and markers. The
-         * game's picture of it (what is chosen, the briefings) becomes a console below your eyes, facing you: look down to
-         * read it. (Up to 0.32 the eye stayed where the head was before the lean, behind the Helldiver's own back, and a
-         * 2 m screen stood between you and the globe; the user: "make the war table more immersive".) */
+         * game's cards (what is chosen, the briefings, the prompts) stand before you as a sheet of light, see-through: the
+         * game's HUD layer alone (hud.cpp HUD_WHOLE, 0.37), the real globe through it. (Up to 0.32 the eye stayed where the
+         * head was before the lean, behind the Helldiver's own back, and a 2 m screen stood between you and the globe; the
+         * user: "make the war table more immersive". 0.33 to 0.36 showed the game's whole picture as a console, its own small
+         * globe and all; the user: "It still spawns a floating window".) The game's own view of it is no place to stand in
+         * instead: the 0.35 lab found it a telephoto (20 degrees high) from the balcony 7.5 m behind the Helldiver - from
+         * there its picture is a small inset over a far table. */
         {
-            bool wasTable = g_warTable, table = around && which == 15;
+            bool wasTable = g_warTable, table = around && which == 15 && !sceneNow;
             g_warTable = table;
-            if (table && !wasTable)
+            if (table && (!wasTable || g_sheetMoved))
             {
                 V3 flat = Norm({headFwdLocal.x, 0, headFwdLocal.z}, {0, 0, -1});
-                g_cinemaW = 0.85f;
-                g_cinemaScreen = FacingEye(hp + flat * 0.68f + V3{0, -0.40f, 0}, hp);
+                g_cinemaW = g_sheetWidth;
+                g_cinemaScreen = FacingEye(hp + flat * g_sheetAhead + V3{0, -g_sheetBelow, 0}, hp);
                 XrSetCinema(g_cinemaScreen, CinemaWidth());
-                LOG("war table: the globe in front of you, the game's picture a console below");
+                if (!wasTable) LOG("war table: the globe in front of you, the game's cards %s", HudSeeThrough() ? "a sheet over it" : "on a console (its HUD layer is not see-through)");
+                g_sheetMoved = false;
             }
-            else if (!table && wasTable)
-            {
-                V3 flat = Norm({headFwdLocal.x, 0, headFwdLocal.z}, {0, 0, -1});
-                g_cinemaW = 0;
-                g_cinemaScreen = MakePose(QAxisAngle({0, 1, 0}, atan2f(-flat.x, -flat.z)), hp + flat * g_cfg.cinemaDistance);
-                XrSetCinema(g_cinemaScreen, CinemaWidth());
-            }
+            else if (!table && wasTable) ScreenAhead(hp, headFwdLocal);
         }
+        TableHand(in, g_warTable && menuInput == 1, Norm(LocalDir(viewRight), {1, 0, 0}), Norm(LocalDir(viewUp), {0, 1, 0}), now0, (float)Clampf((float)dt, 0, 0.1f));
         g_menuFrames++;
         g_menuInWorld += around;
         g_menuBody += around && g_passValid;
         g_menuAround = around;
-        if (!around) CinemaFollow(hp, headFwdLocal, now0, (float)Clampf((float)dt, 0, 0.1f));
+        /* while the game only loads (a world being swapped in, the title, the launch, the flight home) and nothing of its world
+         * can be shown around you, its picture is a console below the eyes in the dark - not a cinema screen */
+        {
+            static bool wasConsole;
+            bool console = !around && !menuUp && !g_manualCinema && (held || carried || state == HF_STATE_PREPARE_MISSION || state == HF_STATE_PREPARE_SHIP || state == HF_STATE_TITLE);
+            float fdt = (float)Clampf((float)dt, 0, 0.1f);
+            if (console != wasConsole)
+            {
+                if (console) g_cinemaW = 0.70f;
+                else ScreenAhead(hp, headFwdLocal);
+                LOG("cinema: the game's picture %s", console ? "a console below your eyes (it loads)" : "the screen again");
+            }
+            if (console) ConsoleFollow(hp, headFwdLocal, fdt, !wasConsole);
+            else if (!around || (sceneNow && menuUp)) CinemaFollow(hp, headFwdLocal, now0, fdt); /* (a menu over a scene: before you) */
+            wasConsole = console;
+        }
         g_passValid = false;
-        HudLayer(around ? HUD_HIDE : HUD_LEAVE);
+        MeleeEnd();
+        g_commandWheel = false;
+        SwitchesTick(SwitchesIn());
+        /* the worlds swapping or loading right after a scene: its last picture stays around you, the console not shown (0.36 showed
+         * the game's loading picture as a small console there; the user: "sometimes it goes back to a small floating screen") */
+        static double sceneSeenAt = -10;
+        static bool keep;
+        if (sceneNow && around) sceneSeenAt = now0;
+        /* (only where a scene hands over to the swap at once, its picture still up - the lab's failed mission had a moment of play
+         * between, the picture gone, and nothing to show; at most 12 s) */
+        bool keepable = !sceneNow && !menuUp && !g_manualCinema && (held || state == HF_STATE_PREPARE_MISSION || state == HF_STATE_PREPARE_SHIP);
+        if (!keepable || now0 - sceneSeenAt > 12) keep = false;
+        else if (!keep && now0 - sceneSeenAt < 0.5) keep = true;
+        {
+            static bool kept;
+            static int logs;
+            if (keep != kept && logs++ < 40) LOG("scene: %s", keep ? "its last picture kept around you while the game swaps its worlds" : "no picture kept");
+            kept = keep;
+        }
+        XrKeepAround(keep);
+        XrHideScreen((sceneNow && around && !menuUp) || keep);
+        StereoProbeSet(false, 0, 0);
+        /* (0.42) over a scene around you - the mission's summary - only what is written, as at the war table: the game's whole picture and
+         * the dark plate behind it stood before the view you were to see ("get rid of the floating square background") */
+        bool sheet = around && HudSeeThrough() && (g_warTable || (sceneNow && menuUp));
+        HudLayer(!around ? HUD_LEAVE : sheet ? HUD_WHOLE : HUD_HIDE);
+        EyesTurn(EyeCam());
+        RateFrame(false, NULL, NULL, NULL);
         XrPushRenderPose(in.head, fov, true, push);
         {
             float w, h;
             CinemaSize(&w, &h);
-            NoticeFrameAround(g_cinemaScreen, w, h, around);
+            NoticeFrameAround(g_cinemaScreen, w, h, around && !sheet);
         }
         XrSetLaser(false);
         XrSetPanelPose(false, {}, 0);
@@ -2019,13 +2983,19 @@ void Tick()
         StratTick(StratInput());
         StratTerminalKeys(StratInput(), false);
         StimHold(false);
+        CarryFrame(0); /* (seen from outside in a scene: as the game has him) */
         LearnAndSteer(gameYaw, gamePitch, gameYaw, gamePitch, false, g_cfg.mouseGain);
         g_prev = in;
         return;
     }
 
+    /* play: no scene around you, the picture never hidden */
+    if (g_sceneMode) { g_sceneMode = false; g_sceneAligned = false; LOG("scene: over (play)"); }
+    EyesSceneWant(false, 0);
+    XrHideScreen(false);
+    XrKeepAround(false);
     /* turning (right stick; in the stratagem menu its flicks are arrows) */
-    float turn = StratOpen() || g_emoteWheel ? 0.0f : R.stick.x;
+    float turn = StratOpen() || StickTaken() ? 0.0f : R.stick.x;
     if (g_cfg.turnMode == 0)
     {
         if (fabsf(turn) > 0.7f && g_snapArmed) { g_yaw -= (turn > 0 ? 1 : -1) * g_cfg.snapDeg * kDeg; g_snapArmed = false; XrHaptic(1, 0.1f, 0.02f); g_chestInit = false; }
@@ -2075,8 +3045,46 @@ void Tick()
     RideGameCamera(gamePos);
     bool behind = firstPerson && RideBehind(), inBody = firstPerson && !behind;
     bool apartView = !inBody || g_ride.what; /* (the eye is not the Helldiver's: what it looks at the game's camera sees the same way) */
-    g_eye = anchor + Lean(hp, headFwdLocal, inBody);
+    V3 lean = Lean(hp, headFwdLocal, inBody);
+    g_eye = anchor + lean;
     g_head = hp;
+    /* Dark only where the eye has gone into something and would see through it (0.35.1). Never for leaning (0.34 darkened
+     * when the head leaned past the body's reach: 13 times in one mission, at terminals and beacons), never for a knock-down
+     * (0.35 darkened each ragdoll; the user: "is not that, is when the camera goes through another model and can see through
+     * it - everything going black is not a good vr experience"): a ragdoll is first person, as the game throws you.
+     *   in a model     the game's depth says the eye pressed into something not of the Helldiver and went on through it
+     *                  (UpdateThrough, above)
+     *   in the ground  the eye stops 8 cm over the feet; only the head pushed 10 cm further makes it dark */
+    {
+        static float blind;
+        float want = 0;
+        const char* why = NULL;
+        bool onFoot = state == HF_STATE_MISSION && haveAvatar && !g_ride.what && !behind && !hellpod && !g_dropVr && !g_cinema;
+        if (onFoot && inBody)
+        {
+            /* the ground under the Helldiver: its feet - or, where an animation has its root far over its head, under the head */
+            V3 hb;
+            float ground = avatarRoot.z;
+            if (g_avatar.head >= 0 && BodyNodeWorld(g_avatar.head, &hb, NULL)) ground = fminf(ground, hb.z - 0.20f);
+            float floorZ = ground + 0.08f, under = floorZ - g_eye.z;
+            if (under > 0) { g_eye.z = floorZ; if (under > 0.10f) { want = fmaxf(want, (under - 0.10f) / 0.08f); why = "the head pushed into the ground"; } }
+        }
+        /* (not while the Helldiver is low - a dive, prone: the ground then fills the view a few cm off as the eye slides along it, and
+         * the user's 0.36 mission took two dives for "in a model"; the ground has its own rule above) */
+        V3 hbp;
+        bool standing = g_avatar.head >= 0 && BodyNodeWorld(g_avatar.head, &hbp, NULL) && hbp.z - avatarRoot.z > 1.0f;
+        bool probing = g_cfg.blindSurfaces && (state == HF_STATE_MISSION || state == HF_STATE_SHIP) && haveAvatar && !g_ride.what && !behind && !hellpod && !g_dropVr && !g_cinema && inBody && standing;
+        StereoProbeSet(probing, g_zNear, g_zFar);
+        if (probing && UpdateThrough(now0, g_eye, WorldDir(headFwdLocal))) { want = 1; why = "in a model"; }
+        want = Clampf(want, 0, 1);
+        blind += (want - blind) * (want > blind ? 0.45f : 0.25f);
+        if (blind < 0.02f) blind = 0;
+        XrSetBlind(blind);
+        static int logs;
+        static bool wasBlind;
+        if ((blind > 0.5f) != wasBlind && logs++ < 60) LOG("eye: %s", blind > 0.5f ? (why ? why : "dark") : "the view again");
+        wasBlind = blind > 0.5f;
+    }
 
     /* the camera at the head - one picture (stereo=2 makes each eye's from it and its depth: stereo.cpp) - or, the game
      * drawing both eyes (stereo=1, eyes.cpp), at the left eye, a second camera at the right */
@@ -2087,16 +3095,96 @@ void Tick()
     uint32_t rightUnit = 0;
     uintptr_t rightCamera = 0;
     float eyeHalf = XrEyeHalf();
-    bool both = EyesFrame((void*)world, g_cfg.stereo == 1 && !marked && XrActive() && GraphicsRtx() && !GraphicsBusy(), true, &rightUnit, &rightCamera);
-    if (!both && g_cfg.menuVr && g_cfg.stereo != 1 && GraphicsRtx()) EyesPrepare((void*)world); /* (ready for a menu: it takes ten frames) */
+    bool depth = !marked && XrActive() && GraphicsTwoEyes() && !GraphicsBusy();
+    /* (stereo=3, aiming down a sight: what the made eye cannot know is the gun's own side, right before it - see g_aimPolicy) */
+    int policy = g_aimPolicy >= 0 ? g_aimPolicy : g_cfg.fastAim;
+    int aiming = g_cfg.stereo == 3 && depth && policy ? AimingEye(WorldPoint(hp), WorldDir(QRot(ToQ(in.head.orientation), {1, 0, 0})), eyeHalf / g_cfg.worldScale, now0) : -1;
+    bool both = EyesFrame((void*)world, (g_cfg.stereo == 1 || (aiming >= 0 && policy == 3)) && depth, true, &rightUnit, &rightCamera);
+    if (!both && g_cfg.menuVr && g_cfg.stereo != 1 && GraphicsTwoEyes()) EyesPrepare((void*)world); /* (ready for a menu: it takes ten frames) */
     g_menuAround = false;
     NoticeFrameAround(g_cinemaScreen, 0, 0, false);
-    HudLayer(g_cfg.hud != HUD_GAME ? HUD_LIFT : HUD_LEAVE);
-    SetCamera(both ? Beside(in.head, -eyeHalf) : in.head, marked);
-    float fov = ApplyCameraOptics(cameraUnit, in, firstPerson);
-    if (both) PlaceRightCamera(rightUnit, rightCamera, Beside(in.head, eyeHalf));
+    /* (stereo=3) one eye a frame, by turns: the same camera at the one eye, then at the other - to the game a camera that moves 6 cm
+     * from side to side, its movement vectors true from each picture to the next */
+    static int drawnEye, nextEye, inRow;
+    static uint32_t turnNo;
+    XrPaceHeavy(g_cfg.stereo == 3 && both);
+    if (g_cfg.stereo == 3 && XrFrameGenOn() && !strcmp(XrFrameGenName(), "OFXR Bridge"))
+    {
+        static bool told;
+        if (!told) { told = true; LOG("eyes: fast 3D with %s: it makes pictures from the game's DLSS motion, which fast 3D bends: 3D on or off suits it", XrFrameGenName()); Notice("fast 3D and OFXR Bridge", "3D on or off suits it better"); }
+    }
+    bool turns = g_cfg.stereo == 3 && depth && !both;
+    if (turns && aiming >= 0 && policy == 2) drawnEye = nextEye = aiming, inRow = 0;
+    else if (turns && aiming >= 0 && policy == 1)
+    {
+        static uint32_t k;
+        drawnEye = k % 3 == 2 ? 1 - aiming : aiming;
+        if (++inRow >= XrFramesPerShown()) { k++; inRow = 0; }
+        nextEye = k % 3 == 2 ? 1 - aiming : aiming;
+    }
+    else if (turns)
+    {
+        /* Not left, right, left, right for good: the engine moves what it draws a little each frame - the clouds by sixteen places, DLSS's
+         * picture by a part of a pixel - and an eye that has only every second of those never gets the others (lines in a still sky: the
+         * 0.39 lab). After sixteen the one that just had its turn has another, and so the other half of them. */
+        auto eyeOf = [](uint32_t n) { return (int)((n ^ (n >> 4)) & 1); };
+        drawnEye = eyeOf(turnNo);
+        if (++inRow >= XrFramesPerShown()) { turnNo++; inRow = 0; }
+        nextEye = eyeOf(turnNo);
+    }
+    /* each eye's picture only as far as that eye sees (trim_views): the HUD's layer, laid over a picture whose middle is not straight
+     * ahead, would stand elsewhere in each eye, so it is taken off and shown over the view (HUD_OVER) - once it is known that it can be */
+    Span own[2];
+    bool twoEyes = both || turns, trusted = HudTrusted(), lop = twoEyes && trusted && g_cfg.trimViews && EyeReach(in, own), over = lop || (turns && trusted);
+    /* The markers on the HUD's layer - pings, names, what lies on the ground to pick up - the game placed during its update, for its
+     * camera as the last render step left it: by turns the other eye's, a frame ago. Laid over the view from where the head is now,
+     * they jumped by the eyes' distance each frame and trailed each move of the head (the user, 0.39: "The UI indicators on the floor
+     * for weapons, ammo, siringes, granades, flickers with motion"). So the layer goes with that camera (xr.cpp MidLayers) - also with
+     * 3D off now: taken off the picture, it stays on what it marks while the head moves. */
+    bool hudCam = g_camTick == g_tickNo - 1 && g_camFov > 0 && !g_camMarked && !marked;
+    XrPosef hudPose = g_camPose;
+    float hudFov = g_camFov;
+    int hudEye = g_camEye;
+    bool hudLop = g_camLop;
+    Span hudSpan = g_camSpan;
+    over = over || (trusted && g_cfg.hud != HUD_GAME);
+    HudLayer(over ? HUD_OVER : g_cfg.hud != HUD_GAME || (twoEyes && !trusted) ? HUD_LIFT : HUD_LEAVE);
+    SetCamera(both ? Beside(in.head, -eyeHalf) : turns ? Beside(in.head, drawnEye ? eyeHalf : -eyeHalf) : in.head, marked);
+    float fov = ApplyCameraOptics(cameraUnit, in, firstPerson, lop ? &own[turns ? drawnEye : 0] : NULL);
+    g_camFov = fov;
+    g_camEye = turns ? drawnEye : -1;
+    g_camLop = lop && g_lopKeep && g_objLop;
+    if (g_camLop) g_camSpan = own[turns ? drawnEye : 0];
+    if (both) PlaceRightCamera(rightUnit, rightCamera, Beside(in.head, eyeHalf), 0, 0, 0, 0, lop ? &own[1] : NULL);
     PushInfo push = Push(in, marked);
     push.both = both;
+    push.hudCam = hudCam; push.hudPose = hudPose; push.hudFov = hudFov; push.hudEye = hudEye; push.hudLop = hudLop; push.hudSpan = hudSpan;
+    Q hr = ToQ(in.head.orientation);
+    push.right = WorldDir(QRot(hr, {1, 0, 0}));
+    push.up = WorldDir(QRot(hr, {0, 1, 0}));
+    push.ahead = WorldDir(QRot(hr, {0, 0, -1}));
+    push.at = WorldPoint(hp);
+    push.eye = turns ? drawnEye : -1;
+    if ((turns || g_labTruth) && !marked) BodyNear(&push.bodies);
+    {
+        int fw, fh;
+        XrFrameSize(&fw, &fh);
+        Span one = SpanOf(fov, fw > 0 && fh > 0 ? (float)fw / (float)fh : 1);
+        EyeCam cam;
+        cam.eye = push.eye;
+        cam.next = turns ? nextEye : -1;
+        cam.apart = lop;
+        cam.known = !both && !marked;
+        cam.right = push.right; cam.up = push.up; cam.ahead = push.ahead;
+        cam.at = push.at + push.right * ((turns ? drawnEye ? eyeHalf : -eyeHalf : 0) / g_cfg.worldScale);
+        cam.span = lop ? own[turns ? drawnEye : 0] : one;
+        cam.bodies = push.bodies;
+        EyesTurn(cam);
+        StereoPlanes(g_zNear, g_zFar);
+        RateFrame(XrActive() && !marked, lop ? &own[0] : NULL, lop ? &own[1] : NULL, &one);
+    }
+    push.spans = lop;
+    if (lop) memcpy(push.span, own, sizeof own);
     XrPushRenderPose(in.head, fov, false, push);
     if (state == HF_STATE_MISSION) SizeDownNow(now0);
     V3 f = viewFwd;
@@ -2138,13 +3226,18 @@ void Tick()
     for (int h = 0; h < 2; h++)
         if (in.hand[h].stickClick && !g_prev.hand[h].stickClick) { clickAt[h] = now0; clickHeld[h] = false; }
     bool heldLeft = L.stickClick && !clickHeld[0] && now0 - clickAt[0] > 0.45, heldRight = R.stickClick && !clickHeld[1] && now0 - clickAt[1] > 0.45;
-    if (L.stickClick && !g_prev.hand[0].stickClick) { ranBefore = g_sprint; g_sprint = !g_sprint; }
+    /* RUNNING always: the stick pushed far runs; a click walks, until the stick is let go; firing, a throw, the stratagems, a
+     * terminal stop it for a moment (they need the aim key, which running lets go) */
+    static bool walking, walkedBefore;
+    static double runRests;
+    if (L.stickClick && !g_prev.hand[0].stickClick) { ranBefore = g_sprint; g_sprint = !g_sprint; walkedBefore = walking; walking = !walking; }
     if (heldLeft)
     {
         clickHeld[0] = true;
+        walking = walkedBefore;
         g_sprint = ranBefore;
         XrHaptic(0, 0.5f, 0.06f);
-        OptionNext(OPT_FLASHLIGHT, NULL);
+        OptionNextQuiet(OPT_FLASHLIGHT);
     }
     if (heldRight)
     {
@@ -2156,6 +3249,12 @@ void Tick()
     }
     if (state == HF_STATE_MISSION && g_selection >= 1 && g_selection <= 3) WeaponsFlashlight(g_cfg.flashlight != 0);
     if (mag < 0.2f || driver) g_sprint = false;
+    if (g_cfg.run == RUN_ALWAYS)
+    {
+        if (mag < 0.2f) walking = false;
+        if (R.trigger > 0.25f || g_throw.active || StratOpen() || TerminalActive() || g_selection > 3) runRests = now0 + 0.6;
+        g_sprint = mag > 0.8f && !walking && now0 >= runRests && !driver && !seated;
+    }
     /* a key held down to run is held; one pressed to run is pressed once (the game runs until you stop) */
     static bool ran;
     if (g_cfg.keySprint.how == HOW_HOLD || driver) InputHold(g_cfg.keySprint, g_sprint && !driver);
@@ -2200,8 +3299,24 @@ void Tick()
     static double useSince;
     bool yHeld = !TerminalActive() && L.button2 && !stimUsed;
     if (yHeld && !g_prev.hand[0].button2) useAsked = true;
+    /* (0.42) The free hand stretched out - or down to the ground - and closed: what it reaches for is used, as Y does with what you look at,
+     * for as long as it stays closed: a sample or a magazine picked up, a button, a lever, a valve. Where there is nothing to use, nothing happens. */
+    static bool reachWas;
+    if (g_handOut && (L.squeeze < 0.35f || !L.valid || TerminalActive() || StratOpen() || g_twoHand)) g_handOut = false;
+    bool reaching = g_handOut && !TerminalActive();
+    if (reaching && !reachWas)
+    {
+        useAsked = true;
+        yDownAt = now0;
+        XrHaptic(0, 0.25f, 0.03f);
+        static int logs;
+        if (logs++ < 20) LOG("interact: the free hand reaches out and closes");
+    }
+    reachWas = reaching;
+    yHeld |= reaching;
     if (TerminalActive() || stimUsed) useAsked = false;
     V3 useDir = apartView ? f : Norm(g_eye + f * 2.0f - gamePos, f);
+    if (reaching && !apartView) { V3 hw = WorldPoint(ToV(L.grip.position)); useDir = Norm(hw + (hw - g_eye) * 0.5f - gamePos, useDir); }
     float offUse = acosf(Clampf(Dot(useDir, gameForward), -1, 1)) / kDeg;
     if (useAsked && (offUse < 6 || g_ride.what || now0 - yDownAt > 0.4))
     {
@@ -2234,6 +3349,8 @@ void Tick()
         LOG("stim: used (the left hand against the body)");
     }
     bool syringe = StimHold(stimReady); /* (the game's own, once learnt; the picture until then) */
+    /* (what of him is drawn: in his head, on foot or in a seat, in play; from outside all of him) */
+    CarryFrame(inBody && !g_cinema && !drop3d && !hellpod && state == HF_STATE_MISSION ? (g_cfg.handsOnly ? 2 : g_cfg.hideBack ? 1 : 0) : 0);
     ShowStim(stimReady && !syringe, L, hp);
     /* the right stick's click, as it is let go (held: the laser, above): the next weapon - the primary, the secondary, the support weapon once you have one, the
      * primary again (0.13 went between the first two only, and a support weapon put away never came back). A support
@@ -2264,7 +3381,7 @@ void Tick()
     }
     if (g_sprint) g_physCrouch = false;
     static bool crouchArmed = true;
-    if (R.stick.y < -0.75f && fabsf(R.stick.x) < 0.5f && crouchArmed && !StratOpen() && !g_emoteWheel) { if (driver) InputTap(VK_LCONTROL, 80); else InputTap(g_cfg.keyCrouch, 80); crouchArmed = false; XrHaptic(1, 0.2f, 0.03f); } /* (a car: a gear down) */
+    if (R.stick.y < -0.75f && fabsf(R.stick.x) < 0.5f && crouchArmed && !StratOpen() && !StickTaken()) { if (driver) InputTap(VK_LCONTROL, 80); else { InputTap(g_cfg.keyCrouch, 80); } crouchArmed = false; XrHaptic(1, 0.2f, 0.03f); } /* (a car: a gear down) */
     if (R.stick.y > -0.3f) crouchArmed = true;
 
     /* physical crouch: the head physical_crouch_m below where it was at the recenter crouches the Helldiver; up again
@@ -2275,7 +3392,7 @@ void Tick()
         if (!g_physCrouch && drop > g_cfg.physicalCrouchM) { InputTap(g_cfg.keyCrouch, 80); g_physCrouch = true; XrHaptic(0, 0.2f, 0.03f); }
         else if (g_physCrouch && drop < g_cfg.physicalCrouchM - 0.15f) { InputTap(g_cfg.keyCrouch, 80); g_physCrouch = false; }
     }
-    if (R.stick.y > 0.75f && fabsf(R.stick.x) < 0.5f && g_pingArmed && !StratOpen() && !g_emoteWheel) { if (driver) InputTap(VK_LSHIFT, 80); else InputTap(g_cfg.keyPing, 80); g_pingArmed = false; } /* (a gear up) */
+    if (R.stick.y > 0.75f && fabsf(R.stick.x) < 0.5f && g_pingArmed && !StratOpen() && !StickTaken()) { if (driver) InputTap(VK_LSHIFT, 80); else InputTap(g_cfg.keyPing, 80); g_pingArmed = false; } /* (a gear up) */
     if (R.stick.y < 0.3f) g_pingArmed = true;
 
     /* X: the grenade. A tap throws it where you look (the game's own throw); held, it goes to the left hand and letting
@@ -2309,7 +3426,41 @@ void Tick()
     bool combo = armed && L.valid && L.trigger > 0.6f && L.squeeze > 0.6f && !g_twoHand && !g_xHolding;
     static double ltSince = -1;
     bool mapWasHeld = g_mapHeld;
-    if (!g_mapHeld && !StratOpen() && !seated && L.trigger > 0.6f && L.squeeze < 0.3f)
+    /* With the right hand empty (its grip twice) the left trigger held is the wheel of commands to your squad - follow me, hold, yes, no,
+     * thanks - the game's own (its gamepad way: the right shoulder button held, the right stick picks, letting go sends it). The right stick
+     * picks, or the left hand moved the way of one. */
+    {
+        static double since = -1;
+        static V3 from;
+        bool can = (g_emptyHand || (!g_cfg.triggerMap && !g_twoHand && !SwitchesOn())) && armed && g_canEmote && menuInput == 1 && L.valid && !StratOpen() && !seated && !g_xHolding && L.squeeze < 0.4f;
+        if (!can || L.trigger < 0.35f)
+        {
+            if (g_commandWheel) XrHaptic(0, 0.3f, 0.03f);
+            g_commandWheel = false;
+            since = -1;
+        }
+        else if (L.trigger > 0.6f && !g_commandWheel)
+        {
+            if (since < 0) since = now0;
+            if (now0 - since > (g_emptyHand ? 0.15 : 0.25)) /* (with a gun: time for the grip, the stratagems) */
+            {
+                g_commandWheel = true;
+                from = ToV(L.grip.position);
+                XrHaptic(0, 0.35f, 0.04f);
+                static int logs;
+                if (logs++ < 20) LOG("commands: the wheel open (the left trigger held, %s)", g_emptyHand ? "the right hand empty" : "a gun in the right hand");
+            }
+        }
+        if (g_commandWheel)
+        {
+            V3 d = ToV(L.grip.position) - from, ahead = Norm({headFwdLocal.x, 0, headFwdLocal.z}, {0, 0, -1}), side = {-ahead.z, 0, ahead.x};
+            float x = Dot(d, side) / 0.08f, y = d.y / 0.08f;
+            bool stick = R.stick.x * R.stick.x + R.stick.y * R.stick.y > 0.09f, hand = x * x + y * y > 0.25f;
+            g_commandX = stick ? R.stick.x : hand ? Clampf(x, -1, 1) : 0;
+            g_commandY = stick ? R.stick.y : hand ? Clampf(y, -1, 1) : 0;
+        }
+    }
+    if (g_cfg.triggerMap && !g_mapHeld && !StratOpen() && !seated && !g_emptyHand && L.trigger > 0.6f && L.squeeze < 0.3f)
     {
         if (ltSince < 0) ltSince = now0;
         if (now0 - ltSince > 0.3) { g_mapHeld = true; XrHaptic(0, 0.2f, 0.03f); }
@@ -2330,7 +3481,20 @@ void Tick()
     static bool tookGun; /* this pull of the trigger brought the gun back: it fires with the next */
     if (g_emptyHand && R.trigger > 0.55f) { EmptyHand(false, "the trigger"); tookGun = true; }
     if (R.trigger < 0.3f) tookGun = false;
-    bool fire = armed && !tookGun && (pull > 0.55f || (g_fireHeld && pull > 0.35f));
+    /* (RELOAD by hand: a magazine out of the gun - let go of, ended, or kept too long) */
+    if (g_mag.state == MAG_IN_HAND && in.hand[0].squeeze < 0.35f) { g_mag.state = MAG_DROPPED; g_mag.since = now0; LOG("reload by hand: the magazine let go of, not in the gun: the next one at the hip"); }
+    if (g_mag.state != MAG_NONE)
+    {
+        const char* why = !armed ? "ended (not on foot in a mission)" : g_heldEntity != g_mag.entity || g_selection != g_mag.selection ? "ended (another weapon)" :
+            g_ride.what || g_emptyHand ? "ended (the gun put away)" : now0 - g_mag.since > 12 ? "ended (12 s without the magazine going in)" : NULL;
+        if (why) MagEnd(why);
+    }
+    bool fire = armed && !tookGun && !MagHoldsFire() && (pull > 0.55f || (g_fireHeld && pull > 0.35f));
+    {
+        static bool toldHeld;
+        if (MagHoldsFire() && pull > 0.55f && !toldHeld) { toldHeld = true; LOG("reload by hand: the trigger pulled while the magazine is out: held back"); }
+        if (!MagHoldsFire()) toldHeld = false;
+    }
     if (fire && !g_fireHeld) { g_itemThrowHeld = holdingItem; XrHaptic(1, 0.25f, 0.02f); }
     if (!fire && g_fireHeld && g_itemThrowHeld) ThrowRelease(PeakVelocity(1), THROW_FIRE_HELD); /* the fire key stays down until it throws */
     g_fireHeld = fire;
@@ -2354,6 +3518,7 @@ void Tick()
         else if (grab && zone == Z_SECONDARY && h == 1) { InputTap(g_cfg.keySecondary, 80); XrHaptic(h, 0.6f, 0.06f); }
         else if (grab && zone == Z_SUPPORT) { InputTap(g_cfg.keySupport, 80); XrHaptic(h, 0.6f, 0.06f); }
         else if (grab && zone == Z_STIM) { InputTap(g_cfg.keyStim, 80); g_stimAt = h == 0 ? now0 : -10; StimUsed(); XrHaptic(h, 0.7f, 0.12f); }
+        else if (grab && zone == Z_MAGAZINE && h == 0 && armed) MagTake(now0, WeaponsHeld().melee);
         if (grab && h == 1)
         {
             static double gripAt = -10;
@@ -2364,31 +3529,60 @@ void Tick()
     }
     if (!haveAvatar || g_ride.what || state != HF_STATE_MISSION || hellpod) EmptyHand(false, "not on foot");
 
-    /* the weapon's ray: the right controller's, or - two hands on it - from the right hand through the left */
+    /* the weapon's ray: the right controller's, turned with two hands on it */
     V3 rGrip = ToV(R.grip.position), lGrip = ToV(L.grip.position);
+    const bool melee = WeaponsHeld().melee;
+    bool reloaded = false, mayReach;
     {
-        Q aimQ = R.valid ? QMul(ToQ(R.aim.orientation), QAxisAngle({1, 0, 0}, g_cfg.weaponPitchDeg * kDeg)) : QIdentity();
-        V3 aimFwd = QRot(aimQ, {0, 0, -1}), aimUp = QRot(aimQ, {0, 1, 0});
+        Q frame = HeldFrame(R);
+        V3 aimFwd = QRot(frame, {0, 0, -1}), aimUp = QRot(frame, {0, 1, 0}), aimRight = Norm(Cross(aimFwd, aimUp));
         LearnSupport();
         bool leftGrab = Rising(L.squeeze, g_prev.hand[0].squeeze, 0.6f) && g_zoneOf[0] < 0 && R.valid && L.valid &&
             L.trigger < 0.5f && !leftItem && !StratOpen() && !driver;
         /* where this gun's own left-hand place is (the gun's own joint): a grab there is two hands - even
          * close to the grip, as on a pistol, where it comes before the reload's place under it */
         V3 support;
-        bool known = SupportPoint(rGrip, Norm(Cross(aimFwd, aimUp)), aimFwd, aimUp, &support);
-        bool atSupport = known && Len(lGrip - support) < (Len(support - rGrip) > 0.12f ? 0.15f : 0.08f);
-        bool twoNow = g_cfg.twoHanded && leftGrab && !g_twoHand && !g_emptyHand &&
-                      (atSupport || (!known && Len(lGrip - (rGrip + aimFwd * 0.28f)) < 0.2f));
+        bool known = SupportPoint(rGrip, aimRight, aimFwd, aimUp, &support);
+        bool atSupport = known && Len(lGrip - support) < (melee ? 0.2f : Len(support - rGrip) > 0.12f ? 0.15f : 0.08f);
+        bool atFront = !melee && Len(lGrip - (rGrip + aimFwd * 0.28f)) < 0.2f; /* (a blade has no front to hold: only its own place, if any) */
+        /* a long melee weapon: the left hand anywhere on its shaft, as on a staff - it runs through both hands (0.43) */
+        float along = Dot(lGrip - rGrip, aimUp);
+        bool onShaft = melee && along > 0.12f && along < 0.8f && Len(lGrip - rGrip - aimUp * along) < 0.14f;
+        bool canTwo = g_cfg.twoHanded && leftGrab && !g_twoHand && !g_emptyHand, twoNow = canTwo && (atSupport || onShaft || (!known && atFront));
         /* the left hand slapped under the weapon (the magazine): reload */
-        if (leftGrab && !twoNow && Len(lGrip - (rGrip - aimUp * 0.12f + aimFwd * 0.06f)) < 0.11f)
-        { InputTap(g_cfg.keyReload, 80); XrHaptic(0, 0.5f, 0.05f); XrHaptic(1, 0.3f, 0.05f); leftGrab = false; }
+        if (leftGrab && !twoNow && !melee && Len(lGrip - (rGrip - aimUp * 0.12f + aimFwd * 0.06f)) < 0.11f)
+        { InputTap(g_cfg.keyReload, 80); XrHaptic(0, 0.5f, 0.05f); XrHaptic(1, 0.3f, 0.05f); leftGrab = false; reloaded = true; }
         /* the left hand on the weapon's front (or its own place): two hands */
-        if (leftGrab && (twoNow || (g_cfg.twoHanded && !g_twoHand && !g_emptyHand && Len(lGrip - (rGrip + aimFwd * 0.28f)) < 0.2f)))
-        { g_twoHand = true; XrHaptic(0, 0.4f, 0.04f); XrHaptic(1, 0.2f, 0.03f); }
+        if (leftGrab && (twoNow || (canTwo && atFront)))
+        {
+            V3 d = lGrip - rGrip, hand = {Dot(d, aimRight), Dot(d, aimFwd), Dot(d, aimUp)};
+            g_twoHand = true;
+            V3 place = known ? g_supportNow->pos : V3{0, 0, 0};
+            if (Lefty()) place.x = -place.x;
+            g_twoAt = onShaft && !atSupport ? V3{0, 0, along} : LeftHandAt(known, place, hand);
+            XrHaptic(0, 0.4f, 0.04f);
+            XrHaptic(1, 0.2f, 0.03f);
+        }
     }
     if (g_twoHand && (L.squeeze < 0.35f || !L.valid || !R.valid)) g_twoHand = false;
+    mayReach = g_cfg.reachUse && armed && !g_twoHand && !vehicle && !driver && !g_emoteWheel;
+    if (mayReach && Rising(L.squeeze, g_prev.hand[0].squeeze, 0.6f) && g_zoneOf[0] < 0 && L.valid && L.trigger < 0.4f && !leftItem && !StratOpen() && !reloaded)
+    {
+        V3 d = lGrip - hp;
+        if (sqrtf(d.x * d.x + d.z * d.z) > 0.42f || d.y < -0.80f) g_handOut = true;
+    }
     WeaponAxes wa = Weapon(in);
     V3 aimDir = WorldDir(wa.fwd);
+    {
+        SwitchesIn si;
+        si.both = g_twoHand && armed && !melee && !g_ride.what && !StratOpen() && !TerminalActive() && g_selection >= 1 && g_selection <= 3;
+        si.fires = R.trigger > 0.5f;
+        si.trigger = L.trigger;
+        si.stick = R.stick;
+        si.grip = rGrip; si.fwd = wa.fwd; si.up = wa.up; si.right = wa.right; si.eye = hp;
+        si.now = now0;
+        SwitchesTick(si);
+    }
     /* Shots leave from the weapon as drawn (the hand the arm reached), by its barrel, and meet the line through its sights at
      * the target: the barrel lies 5 to 10 cm under the sights (more on the big guns), so one fired straight along it hits that
      * much under what you aim at. How far that is, the recent shots say, as below; nearer than 15 m it stays 15 (a guess too
@@ -2397,6 +3591,7 @@ void Tick()
     static float converge = 20.0f;
     V3 shotFrom = WorldPoint(ToV(R.aim.position) + wa.fwd * 0.08f), shotDir = aimDir, drawnGrip;
     bool apart = behind || g_ride.what == RIDE_GUN || g_ride.what == RIDE_MECH; /* the gun is not in the hand: it aims where the controller points, and shoots itself */
+    const bool strikes = melee && !apart; /* a melee weapon in the hand */
     if (apart) { if (!behind) shotFrom = g_eye; }
     else if (inBody && g_avatar.skeleton && g_cfg.armIk && BodyAttachWorld(1, &drawnGrip, NULL) && Len(drawnGrip - WorldPoint(ToV(R.grip.position))) < 0.6f)
     {
@@ -2421,17 +3616,19 @@ void Tick()
             if (!known && tellN < 48 && ++frames == 45) /* (drawn and settled) */
             {
                 told[tellN++] = g_heldResource;
-                LOG("gun: %016llx: %s %.0f cm ahead of the hand, %.1f over it, %.1f aside%s; its sight %s%.1f cm over the hand; its root %.1f cm from the hand, its barrel %.1f deg off the controller's",
-                    (unsigned long long)g_heldResource, gun.name, (double)(ahead * 100), (double)(over * 100), (double)(aside * 100), sane ? "" : " (not used)",
+                LOG("gun: %s (%016llx): %s %.0f cm ahead of the hand, %.1f over it, %.1f aside%s; its sight %s%.1f cm over the hand; its root %.1f cm from the hand, its barrel %.1f deg off the controller's",
+                    WeaponsHeld().name, (unsigned long long)g_heldResource, gun.name, (double)(ahead * 100), (double)(over * 100), (double)(aside * 100), sane ? "" : " (not used)",
                     gun.haveSight ? "" : "not found: ", gun.haveSight ? (double)(sightUp * 100) : 0.0, (double)(Len(gun.root - drawnGrip) * 100),
                     (double)(acosf(Clampf(Dot(gun.fwd, aimDir), -1, 1)) / kDeg));
             }
         }
     }
-    if (R.valid && !apart && !driver && !g_emptyHand) WeaponsSetAim(true, shotFrom, shotDir, gameForward, gamePos, g_twoHand);
+    if (R.valid && !apart && !driver && !g_emptyHand && !strikes) WeaponsSetAim(true, shotFrom, shotDir, gameForward, gamePos, g_twoHand);
     else WeaponsSetAim(false, {0, 0, 0}, {1, 0, 0}, gameForward, gamePos, apart);
     /* (from behind a mech, or at a car's gun, the line says where the guns go: nothing else there does) */
-    XrSetLaser((behind ? apart && armed && (g_ride.what != RIDE_CAR || g_selection) : g_cfg.laser == LASER_RED && !apart) && R.valid && !driver && !holdingItem && !leftItem && !g_emptyHand,
+    /* (aim_with_view: the game's green laser would run along your view, its camera's: the mod's own runs along the barrel) */
+    XrSetLaser((behind ? apart && armed && (g_ride.what != RIDE_CAR || g_selection) : (g_cfg.laser == LASER_RED || (g_cfg.laser == LASER_GAME && g_cfg.aimWithView)) && !apart) &&
+        R.valid && !driver && !holdingItem && !leftItem && !g_emptyHand && !strikes,
         LocalPoint(shotFrom), LocalDir(shotDir));
 
     /* Energy weapons - a beam, a flame - fire no shots to kick the hand with. While one fires (its heat climbs, its rounds go,
@@ -2488,7 +3685,16 @@ void Tick()
          * 0.18/0.19 let go of the gun past 45 degrees down: shooting at something near your feet, or the gun simply held
          * low, put the aim and the laser on your view in a snap (your 0.19 test: "sometimes with the gun, other with my
          * view"; its log: the gun 10-100% of each minute). */
-        bool wantGun = can && gunPitch > -72.0f && gunPitch < 75.0f && !g_useAim;
+        /* aim_with_view (0.34): the game places its markers - pings, objectives, names - for its own camera, which followed
+         * the gun: looked at elsewhere, they slid off what they mark (the lab: the gun turned 35 degrees, a ping's marker moved
+         * 100 px over a still world; the user: "HUD markers keep shifting around, they could be fixed to the object instead").
+         * So the camera follows your view while the gun only is held, and the gun once you shoot (the trigger, a second
+         * after), hold it with both hands or aim at a mounted gun; the shots leave the barrel whichever (weapons.cpp). */
+        static double shotAt = -10;
+        if (R.trigger > 0.3f) shotAt = now0;
+        bool engaged = !g_cfg.aimWithView || now0 - shotAt < 1.0 || g_twoHand || g_ride.what != RIDE_NONE || behind; /* ("apart" here is an angle) */
+        /* (a melee weapon strikes where you look: its ray goes all over the place in a swing) */
+        bool wantGun = can && !strikes && gunPitch > -72.0f && gunPitch < 75.0f && !g_useAim && engaged;
         float dt = Clampf((float)(now0 - gunWAt), 0, 0.1f);
         gunWAt = now0;
         gunW = g_useAim ? 0 : Clampf(gunW + (wantGun ? dt : -dt) * 7.0f, 0, 1);
@@ -2529,7 +3735,7 @@ void Tick()
             g_trailN++;
         }
         if (g_throw.active) LearnAndSteer(gameYaw, gamePitch, g_throw.yaw, g_throw.pitch, true, fmaxf(g_cfg.mouseGain, 0.9f));
-        else LearnAndSteer(gameYaw, gamePitch, wantYaw, wantPitch, !StratOpen() && !drop3d && !TerminalActive() && !g_emoteWheel, gainNow);
+        else LearnAndSteer(gameYaw, gamePitch, wantYaw, wantPitch, !StratOpen() && !drop3d && !TerminalActive() && !g_emoteWheel && !g_commandWheel, gainNow);
     }
     static double nextAimLog;
     if (now0 >= nextAimLog && aimFrames > 200)
@@ -2548,7 +3754,69 @@ void Tick()
      * is busy (an item, the weapon's front, the map, the stratagems) or for a second after a throw, a stim or a menu. */
     static double nextMelee, quietUntil;
     if (leftItem || StratOpen() || g_xHolding || g_mapHeld || g_throw.active || stimReady || drop3d || driver || TerminalActive()) quietUntil = now0 + 1.0;
-    for (int h = 0; h < 2; h++)
+    /* (0.42, melee.cpp) Blows by contact: what goes fast enough has the game's own hit box on it for as long, and hits what it meets. Nothing is
+     * pressed, so a hand that moves fast for another reason does nothing but meet the air. */
+    const bool contact = MeleeReady();
+    if (contact)
+    {
+        static V3 tipWas;
+        static uint64_t tipOf;
+        static double tipAt;
+        static float tipSpeed;
+        bool free = armed && !drop3d && !driver && !vehicle && now0 >= quietUntil && !TerminalActive();
+        /* the right hand: the blade's outer half, the gun, or the fist */
+        V3 tip = rGrip + wa.up * 0.6f;
+        float dt = (float)(now0 - tipAt);
+        uint64_t holds = strikes ? g_heldResource : 0;
+        if (!holds || tipOf != holds || dt > 0.2f || dt <= 0) tipSpeed = 0;
+        else tipSpeed += (Len(tip - tipWas) / dt - tipSpeed) * 0.7f;
+        tipOf = holds; tipWas = tip; tipAt = now0;
+        GunPoints gp;
+        bool gunIn = !strikes && !g_emptyHand && g_selection >= 1 && g_selection <= 3 && !apart;
+        float club = gunIn ? WeaponsGunPoints(&gp) ? Clampf(Len(gp.muzzle - gp.root), 0.2f, 1.0f) : 0.5f : 0;
+        MeleeHand(1, free && R.valid && R.trigger < 0.3f && !apart, strikes ? tipSpeed * 0.7f : Len(R.gripVelocity), holds, club);
+        MeleeHand(0, free && L.valid && L.trigger < 0.3f && !g_twoHand && !leftItem && !Lefty(), Len(L.gripVelocity), 0, 0);
+    }
+    /* With a melee weapon in the hand (0.38) a swing strikes as well, whichever way it goes - down, across - by its head's speed: the
+     * weapon's own attack, the fire key (the trigger still is it too, and holds it). Once a swing: its head slows down in between. */
+    bool swung = false;
+    {
+        static V3 headWas, headV;
+        static uint64_t headOf;
+        static double headAt, since;
+        static bool slow;
+        V3 head = rGrip + wa.up * 0.5f;
+        float dt = (float)(now0 - headAt);
+        bool holds = strikes && R.valid && armed && !g_emptyHand;
+        if (!holds || headOf != g_heldResource || dt > 0.2f) { headV = {0, 0, 0}; since = now0; slow = false; }
+        else if (dt > 0.001f) headV = Lerp(headV, (head - headWas) * (1 / dt), 0.6f);
+        if (holds && headOf != g_heldResource)
+        {
+            static int logs;
+            if (logs++ < 12) LOG("melee: %s in the hand: the controller's handle leans %.0f deg up from its ray, the weapon %+.0f deg forward of it", WeaponsHeld().name,
+                (double)(HandleLean(ToQ(R.grip.orientation), ToQ(R.aim.orientation)) / kDeg), (double)(WeaponsHeld().tilt + g_cfg.meleeTilt));
+        }
+        headOf = holds ? g_heldResource : 0;
+        headWas = head;
+        headAt = now0;
+        if (Len(headV) < 0.8f * g_cfg.meleeSpeed) slow = true;
+        if (!contact && holds && slow && now0 - since > 0.6 && now0 >= nextMelee && now0 >= quietUntil && R.trigger < 0.3f && Dot(rGrip - hp, flatLocal) > 0.05f &&
+            MeleeSwing(headV, R.gripVelocity, flatLocal, g_cfg.meleeSpeed))
+        {
+            swung = true;
+            slow = false;
+            static int logs;
+            if (logs++ < 30) LOG("melee: %s swung: its head at %.1f m/s, the hand %.1f (%.1f ahead, %.1f up)", WeaponsHeld().name, (double)Len(headV),
+                (double)Len(R.gripVelocity), (double)Dot(headV, flatLocal), (double)headV.y);
+        }
+    }
+    if (swung)
+    {
+        InputTap(g_cfg.keyFire, 90);
+        XrHaptic(1, 0.9f, 0.1f);
+        nextMelee = now0 + 0.5;
+    }
+    for (int h = 0; h < 2 && !contact; h++)
     {
         const HandState& hs = in.hand[h];
         if (!hs.valid || hs.trigger > 0.3f || now0 < quietUntil || now0 < nextMelee || (h == 0 && g_twoHand)) continue;
@@ -2558,7 +3826,7 @@ void Tick()
         V3 dir = v * (1.0f / speed);
         float forwards = Dot(dir, flatLocal), away = Dot(dir, Norm(out));
         if (forwards < 0.5f || away < 0.35f) continue;
-        InputTap(g_cfg.keyMelee, 80);
+        InputTap(h == 1 && strikes && !g_emptyHand ? g_cfg.keyFire : g_cfg.keyMelee, 80);
         XrHaptic(h, 0.9f, 0.1f);
         nextMelee = now0 + 0.6;
         static int logged;
@@ -2628,7 +3896,7 @@ void Tick()
     bool facing = false;
     if (g_mapHeld)
     {
-        panel.visible = true;
+        panel.visible = panel.front = true;
         XrSetPanelPose(true, frontPose, g_cfg.frontMapWidth);
     }
     else if (padFrame)
@@ -2665,7 +3933,7 @@ void Tick()
         static int frames;
         static double since;
         V3 tipW;
-        if (g_wantPoint && inBody && R.valid && BodyIndexTip(&tipW))
+        if (g_wantPoint && inBody && R.valid && !Lefty() && BodyIndexTip(&tipW))
         {
             if (frames++ == 0) since = now0;
             V3 miss = WorldPoint(strat.tip) - tipW;
@@ -2743,7 +4011,11 @@ void Tick()
             g_statHeadZ = g_statEyeZ = 0;
             g_statEyeN = 0;
             WeaponsStats();
+            if (g_weighMost > 0.5f * kDeg) LOG("weight: %s (ergonomics %.0f, weight %.2f of 1): up to %.1f deg behind the hand", WeaponsHeld().name, (double)WeaponsHeld().ergonomics, (double)g_weighHeft, (double)(g_weighMost / kDeg));
+            g_weighMost = 0;
             BodyStats();
+            CarryStats();
+            MeleeStats();
             PadStats();
             XrFrameStats();
             for (int h = 0; h < 2; h++)

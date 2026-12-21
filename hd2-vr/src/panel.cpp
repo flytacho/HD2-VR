@@ -68,6 +68,24 @@ static void Vitals(Canvas& c)
         snprintf(t, sizeof t, "%d:%02d", s / 60, s % 60);
         Text(c, 14, y, "TIME", 2, RGBA(200, 230, 210, 255));
         Text(c, 14, y + 22, t, 3, s < 300 ? RGBA(240, 120, 80, 255) : RGBA(230, 236, 232, 255));
+        y += 70;
+    }
+    /* your kills this mission, and the combo: going on now (yellow), or the best one */
+    int kills, best;
+    HudKillStats(&kills, &best);
+    if (kills > 0 && y < H - 90)
+    {
+        char t[24];
+        float left;
+        int now = HudCombo(&left);
+        snprintf(t, sizeof t, "%d", kills);
+        Text(c, 14, y, "KILLS", 2, RGBA(200, 230, 210, 255));
+        Text(c, 14, y + 22, t, 3, RGBA(230, 236, 232, 255));
+        if (now >= 2 || best >= 2)
+        {
+            snprintf(t, sizeof t, "%s X%d", now >= 2 ? "COMBO" : "BEST", now >= 2 ? now : best);
+            Text(c, 14, y + 52, t, 2, now >= 2 ? RGBA(255, 228, 0, 255) : RGBA(170, 182, 188, 255));
+        }
     }
 }
 
@@ -136,7 +154,32 @@ static double g_nextRead, g_nextObjectives;
 static float g_sign[2] = {1, 1};             /* generator to world: (g - 1024) times these */
 static uint32_t g_mapPx[W * H];              /* the map without me and the movers (drawn when the points change) */
 static bool g_mapDrawn;
-static const float kMapCx = W * 0.5f, kMapCy = H * 0.5f + 16, kMapR = 168;
+/* Held up in front of you: the map in the middle, what it shows beside it. On the forearm (0.42) a plate of its own, its back solid, the map
+ * at its elbow end as big as it goes, the time, your kills and the rounds at the hand's - where you look first with the arm up. */
+static bool g_front;
+static float kMapCx = 196, kMapCy = H * 0.5f, kMapR = 182;
+static void Layout(bool front)
+{
+    if (front == g_front && kMapR > 1) return;
+    g_front = front;
+    if (front) { kMapCx = W * 0.5f; kMapCy = H * 0.5f + 16; kMapR = 168; }
+    else { kMapCx = 196; kMapCy = H * 0.5f; kMapR = 182; }
+}
+static void Plate(Canvas& c)
+{
+    /* a dark plate, its corners cut as the Helldivers' gear has them, a thin light edge */
+    const int cut = 26;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+        {
+            int in = x < W - 1 - x ? x : W - 1 - x, down = y < H - 1 - y ? y : H - 1 - y, corner = in + down - cut;
+            int d = in < down ? in : down;
+            if (corner < d) d = corner;
+            if (d < 0) continue;
+            Put(c, x, y, d < 3 ? RGBA(120, 134, 128, 255) : RGBA(12 + y / 40, 18 + y / 40, 18 + y / 40, 255));
+        }
+    Fill(c, 396, 26, 399, H - 26, RGBA(255, 228, 0, 170));
+}
 
 /* The kind of an important location (+0xDC), as two lab missions showed them: 7 the main objective, 8 its other sites,
  * 6 the extraction, 3 enemy outposts, 10 points of interest (+0xD4 tells two sorts apart; one matched the "?" on the
@@ -283,6 +326,7 @@ static void DrawMapBase()
 {
     Canvas c = {g_mapPx, W, H};
     Clear(c, RGBA(0, 0, 0, 0));
+    if (!g_front) Plate(c);
     /* the playable area: a dark disc, lighter towards the middle, a faint grid every 100 m */
     float s = kMapR / (g_radius > 10 ? g_radius : 300);
     for (int y = (int)(kMapCy - kMapR - 2); y <= (int)(kMapCy + kMapR + 2); y++)
@@ -305,7 +349,8 @@ static void DrawMapBase()
         if ((x - kMapCx) * (x - kMapCx) + (y - kMapCy) * (y - kMapCy) < (kMapR - 3) * (kMapR - 3)) Disc(c, x, y, 1.3f, RGBA(150, 140, 110, 150));
     }
     /* north */
-    Text(c, (int)kMapCx - 4, (int)(kMapCy - kMapR - 2) - 16, "N", 2, RGBA(170, 210, 190, 255));
+    if (g_front) Text(c, (int)kMapCx - 4, (int)(kMapCy - kMapR - 2) - 16, "N", 2, RGBA(170, 210, 190, 255));
+    else Triangle(c, kMapCx, kMapCy - kMapR + 1, kMapCx - 8, kMapCy - kMapR + 15, kMapCx + 8, kMapCy - kMapR + 15, RGBA(255, 228, 0, 255));
     /* the places: minor first, the important ones on top */
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < g_ptCount; i++)
@@ -330,6 +375,8 @@ static void DrawMapBase()
                 Text(c, (int)x + 6, (int)y - 13, "v", 1, kInk);
             }
         }
+    g_mapDrawn = true;
+    if (!g_front) return;
     /* the key, along the right edge */
     static const struct { int kind; const char* name; } kKey[] = {
         {MK_OBJECTIVE, "OBJECTIVE"}, {MK_EXTRACTION, "EXTRACT"}, {MK_OUTPOST, "ENEMY BASE"}, {MK_POI, "UNKNOWN"}};
@@ -358,8 +405,44 @@ static void DrawMap(V3 me, float heading)
     float fx = cosf(heading), fy = -sinf(heading), rx = -fy, ry = fx;
     Triangle(c, px + fx * 15, py + fy * 15, px - fx * 9 + rx * 9, py - fy * 9 + ry * 9, px - fx * 9 - rx * 9, py - fy * 9 - ry * 9, RGBA(0, 0, 0, 220));
     Triangle(c, px + fx * 12, py + fy * 12, px - fx * 7 + rx * 7, py - fy * 7 + ry * 7, px - fx * 7 - rx * 7, py - fy * 7 - ry * 7, RGBA(90, 255, 130, 255));
-    TopLine(c, 2);
-    Vitals(c);
+    if (g_front) { TopLine(c, 2); Vitals(c); return; }
+    /* the plate's other end, under each other: the time left, kills and combo, the rounds; small, the frame rate */
+    const int x = 416;
+    const uint32_t label = RGBA(150, 168, 160, 255), white = RGBA(236, 240, 238, 255), yellow = RGBA(255, 228, 0, 255);
+    char t[24];
+    int y = 34;
+    if (g_missionLeft >= 0)
+    {
+        int s = (int)g_missionLeft;
+        snprintf(t, sizeof t, "%d:%02d", s / 60, s % 60);
+        TextPx(c, x, y, "TIME LEFT", 15, label);
+        TextPx(c, x, y + 24, t, 44, s < 300 ? RGBA(240, 120, 80, 255) : white);
+        y += 92;
+    }
+    if (g_ammo[0]) { TextPx(c, x, y, "ROUNDS", 15, label); TextPx(c, x, y + 24, g_ammo, 28, RGBA(255, 232, 150, 255)); y += 76; }
+    int kills, best;
+    HudKillStats(&kills, &best);
+    if (kills > 0)
+    {
+        float left;
+        int now = HudCombo(&left);
+        snprintf(t, sizeof t, "%d", kills);
+        TextPx(c, x, y, "KILLS", 15, label);
+        TextPx(c, x, y + 24, t, 28, white);
+        if (now >= 2 || best >= 2)
+        {
+            snprintf(t, sizeof t, "X%d", now >= 2 ? now : best);
+            TextPx(c, x + 110, y, now >= 2 ? "COMBO" : "BEST", 15, label);
+            TextPx(c, x + 110, y + 24, t, 28, now >= 2 ? yellow : white);
+        }
+    }
+    if (g_hpMax > 0 && g_hp >= 0 && g_cfg.hud == HUD_GAME)
+    {
+        float f = Clampf((float)g_hp / (float)g_hpMax, 0, 1);
+        Fill(c, x, H - 74, W - 26, H - 62, RGBA(40, 48, 50, 255));
+        Fill(c, x, H - 74, x + (int)((W - 26 - x) * f), H - 62, f > 0.6f ? RGBA(110, 220, 120, 255) : f > 0.3f ? RGBA(240, 200, 60, 255) : RGBA(240, 80, 60, 255));
+    }
+    if (g_status[0]) TextPx(c, x, H - 46, g_status, 14, label);
 }
 
 static bool g_lastMap;
@@ -389,6 +472,7 @@ void PanelTick(const PanelInput& in)
     double now = NowSeconds();
     XrSetPanelVisible(g_cfg.panel && in.visible);
     if (!g_cfg.panel || !in.visible) return;
+    if (in.front != g_front) { Layout(in.front); g_mapDrawn = false; g_nextDraw = 0; }
     bool map = in.map && (now < g_nextRead ? g_ptCount > 0 : ReadMap());
     if (now >= g_nextRead) g_nextRead = now + 5;
     if (map != g_lastMap) { g_lastMap = map; g_nextRadar = 0; }

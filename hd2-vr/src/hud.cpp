@@ -11,6 +11,14 @@
  * the head as a thing with weight does; or beside the map on the left forearm (hud=1). hud=2 leaves the HUD to the game.
  * Nothing of it is made by the mod: what the game adds - a vehicle's armour, a new weapon's gauge - is there too.
  *
+ * At the war table (HUD_WHOLE, 0.37) the whole layer is lifted instead - the game's cards, the planet's and the mission's,
+ * its pointer and its prompts, all see-through where it drew nothing - and shown as a sheet of its own standing over the
+ * table (xr.cpp: in the menus' screen, in place of the game's picture), the real globe through it: no window.
+ *
+ * With 3D on each eye has a picture of its own reach (HUD_OVER, 0.39): the middle of the left eye's is not the middle of the right
+ * one's, and one layer laid over both would stand double. So all of it is taken off, and what lies between the bands - the
+ * markers, the names, the hits - stands once over the view, far away, where the game drew it (xr.cpp).
+ *
  * On the gun itself: its rounds, or its heat, from the game's own numbers (weapons.cpp). */
 #include "common.h"
 #include "draw.h"
@@ -26,7 +34,7 @@ static const struct { float x0, x1; bool bottom; const char* name; } kParts[PART
     {0, 0.30f, false, "top left"}, {0.30f, 0.70f, false, "top"}, {0.70f, 1, false, "top right"},
     {0, 0.30f, true, "bottom left"}, {0.30f, 0.70f, true, "bottom"}, {0.70f, 1, true, "bottom right"}};
 
-static volatile LONG g_mode;            /* HUD_LEAVE, HUD_LIFT, HUD_HIDE */
+static volatile LONG g_mode;            /* HUD_LEAVE, HUD_LIFT, HUD_HIDE, HUD_WHOLE, HUD_OVER */
 void HudLayer(int mode) { InterlockedExchange(&g_mode, mode); }
 int HudLayerMode() { return g_mode; }
 
@@ -41,6 +49,8 @@ static int g_layerW, g_layerH;          /* the layer they were taken from */
 static UINT g_samples;
 static ID3D12DescriptorHeap* g_rtv;
 static volatile LONG g_lifted;          /* this present's frame */
+static ID3D12Resource* g_whole;         /* HUD_WHOLE, HUD_OVER: the whole layer, resolved (rests in COPY_SOURCE); made when first wanted */
+static volatile LONG g_wholeLifted;     /* ... this present's frame */
 static volatile LONG g_wipeList;        /* the stratagem list too, down the left side (below the band) */
 static struct { ID3D12Resource* r; uint32_t at; } g_old[8]; /* let go once the GPU is done with them */
 static uint32_t g_presents;
@@ -56,6 +66,10 @@ static double g_nextLook;
 static volatile LONG g_trust;           /* 0 not looked yet, 1 see-through, -1 not */
 static volatile LONG g_picture;         /* (F12) the next look goes to a file too */
 void HudLookNow() { g_nextLook = 0; InterlockedExchange(&g_picture, 1); }
+bool HudSeeThrough() { return g_trust >= 0; }
+bool HudTrusted() { return g_trust == 1; }
+bool HudListUp() { return g_wipeList != 0; }
+float HudBand() { return kBand; }
 
 static void Later(ID3D12Resource* r)
 {
@@ -71,6 +85,18 @@ static ID3D12Resource* Make(D3D12_HEAP_TYPE type, const D3D12_RESOURCE_DESC& d, 
     if (!dev || FAILED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, NULL, __uuidof(ID3D12Resource), (void**)&r))) return NULL;
     return r;
 }
+/* HUD_WHOLE, HUD_OVER: the whole layer's copy, made when first wanted (20 MB) */
+static void MakeWhole(int w, int h)
+{
+    if ((g_mode != HUD_WHOLE && g_mode != HUD_OVER) || g_whole) return;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = (UINT64)w; d.Height = (UINT)h; d.DepthOrArraySize = 1; d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    d.SampleDesc.Count = 1;
+    g_whole = Make(D3D12_HEAP_TYPE_DEFAULT, d, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    LOG("hud: the whole layer %dx%d for %s: %s", w, h, g_mode == HUD_OVER ? "the view's middle" : "the war table's sheet", g_whole ? "ok" : "NOT made");
+}
 static bool Ready(const D3D12_RESOURCE_DESC& layer)
 {
     ID3D12Device* dev = XrDevice();
@@ -81,12 +107,18 @@ static bool Ready(const D3D12_RESOURCE_DESC& layer)
         if (FAILED(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&g_rtv))) { g_rtv = NULL; return false; }
     }
     int w = (int)layer.Width, h = (int)layer.Height, bw, bh;
-    if (g_bands && g_layerW == w && g_layerH == h && g_samples == layer.SampleDesc.Count) return g_samples == 1 || g_flat;
+    if (g_bands && g_layerW == w && g_layerH == h && g_samples == layer.SampleDesc.Count)
+    {
+        MakeWhole(w, h);
+        return g_samples == 1 || g_flat;
+    }
     HudBandsSize(w, h, &bw, &bh);
     Later(g_bands);
     Later(g_lookBuf);
     Later(g_flat);
+    Later(g_whole);
     g_flat = NULL;
+    g_whole = NULL;
     D3D12_RESOURCE_DESC d = {};
     d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     d.Width = (UINT64)bw; d.Height = (UINT)bh; d.DepthOrArraySize = 1; d.MipLevels = 1;
@@ -111,6 +143,7 @@ static bool Ready(const D3D12_RESOURCE_DESC& layer)
     InterlockedExchange(&g_lookState, 0);
     g_nextLook = 0;
     bool ok = g_bands && (g_samples == 1 || g_flat);
+    if (ok) MakeWhole(w, h);
     LOG("hud: the game's HUD layer %dx%d, %u sample(s) a pixel, its bands %dx%d: %s", w, h, g_samples, bw, bh, ok ? "ok" : "NOT made");
     return ok;
 }
@@ -151,6 +184,28 @@ void HudLift(ID3D12GraphicsCommandList* l, ID3D12Resource* layer, HudBarriersFn 
             Barrier(g_flat, D3D12_RESOURCE_STATE_RESOLVE_DEST, CS, &b[0]);
         }
         else Barrier(layer, kRead, CS, &b[0]);
+        if (g_mode == HUD_WHOLE)
+        {
+            /* the whole layer as it is (nothing wiped: the game's own picture of the table is not shown) */
+            if (g_whole)
+            {
+                Barrier(g_whole, CS, CD, &b[1]);
+                barriers(l, 2, b);
+                l->CopyResource(g_whole, plain);
+                Barrier(layer, was, kRead, &b[0]);
+                Barrier(g_whole, CD, CS, &b[1]);
+                barriers(l, 2, b);
+                InterlockedExchange(&g_wholeLifted, 1);
+            }
+            else
+            {
+                barriers(l, 1, b);
+                Barrier(layer, was, kRead, &b[0]);
+                barriers(l, 1, b);
+            }
+            ReleaseSRWLockExclusive(&g_lock);
+            return;
+        }
         Barrier(g_bands, CS, CD, &b[1]);
         barriers(l, 2, b);
         D3D12_TEXTURE_COPY_LOCATION to = {}, from = {};
@@ -159,6 +214,16 @@ void HudLift(ID3D12GraphicsCommandList* l, ID3D12Resource* layer, HudBarriersFn 
         D3D12_BOX top = {0, 0, 0, (UINT)w, (UINT)rows, 1}, bottom = {0, (UINT)(h - rows), 0, (UINT)w, (UINT)h, 1};
         l->CopyTextureRegion(&to, 0, 0, 0, &from, &top);
         l->CopyTextureRegion(&to, 0, (UINT)rows, 0, &from, &bottom);
+        bool over = g_mode == HUD_OVER && show && g_whole;
+        if (over)
+        {
+            D3D12_RESOURCE_BARRIER w0;
+            Barrier(g_whole, CS, CD, &w0);
+            barriers(l, 1, &w0);
+            l->CopyResource(g_whole, plain);
+            Barrier(g_whole, CD, CS, &w0);
+            barriers(l, 1, &w0);
+        }
         Barrier(layer, was, show ? RT : kRead, &b[0]);
         Barrier(g_bands, CD, CS, &b[1]);
         barriers(l, 2, b);
@@ -174,7 +239,8 @@ void HudLift(ID3D12GraphicsCommandList* l, ID3D12Resource* layer, HudBarriersFn 
         if (show)
         {
             D3D12_RECT rects[3] = {{0, 0, w, rows}, {0, h - rows, w, h}, {0, rows, (LONG)((float)w * kParts[P_TOP_LEFT].x1), (LONG)((float)h * 0.75f)}};
-            Wipe(l, layer, rects, g_wipeList ? 3 : 2);
+            Wipe(l, layer, over ? NULL : rects, over ? 0 : g_wipeList ? 3 : 2);
+            if (over) InterlockedExchange(&g_wholeLifted, 1);
             Barrier(layer, RT, kRead, &b[0]);
             barriers(l, 1, b);
             InterlockedExchange(&g_lifted, 1);
@@ -203,6 +269,7 @@ void HudHide(ID3D12GraphicsCommandList* l, ID3D12Resource* layer, HudBarriersFn 
 /* ---- the render thread at a present ---- */
 
 ID3D12Resource* HudBands(int w, int h) { return g_lifted && g_layerW == w && g_layerH == h ? g_bands : NULL; }
+ID3D12Resource* HudWhole(int w, int h) { return g_wholeLifted && g_layerW == w && g_layerH == h ? g_whole : NULL; }
 
 /* what is where on the layer, as it was copied a few presents ago */
 static void Look()
@@ -263,7 +330,8 @@ void HudStats()
 void HudPresented()
 {
     g_presents++;
-    if (g_mode == HUD_LIFT && g_lookState == 0 && NowSeconds() >= g_nextLook) InterlockedExchange(&g_lookState, 1);
+    bool lifts = g_mode == HUD_LIFT || g_mode == HUD_OVER;
+    if (lifts && g_lookState == 0 && NowSeconds() >= g_nextLook) InterlockedExchange(&g_lookState, 1);
     if (g_lookState == 2 && g_presents - g_lookAt > 8)
     {
         AcquireSRWLockExclusive(&g_lock);
@@ -271,8 +339,9 @@ void HudPresented()
         InterlockedExchange(&g_lookState, 0);
         ReleaseSRWLockExclusive(&g_lock);
     }
-    if (g_mode == HUD_LIFT && g_trust == 1) { InterlockedIncrement(&g_statWant); if (g_lifted) InterlockedIncrement(&g_statLifted); }
+    if (lifts && g_trust == 1) { InterlockedIncrement(&g_statWant); if (g_lifted) InterlockedIncrement(&g_statLifted); }
     InterlockedExchange(&g_lifted, 0);
+    InterlockedExchange(&g_wholeLifted, 0);
     for (auto& o : g_old)
         if (o.r && g_presents - o.at > 8) { o.r->Release(); o.r = NULL; }
 }
@@ -324,7 +393,7 @@ int HudQuads(const HudView& v, HudQuad* out)
         if (!(v.parts >> p & 1)) continue;
         HudQuad& q = out[n++];
         Quad(&q, v.w, v.h, p, 0, 1);
-        float w = 2 * v.tanH * (kParts[p].x1 - kParts[p].x0) * scale, h = 2 * v.tanV * (float)q.h / (float)v.h * scale;
+        float w = 2 * v.tanH * (kParts[p].x1 - kParts[p].x0) * scale, h = w * (float)q.h / (float)q.w;
         float ax = tanf(kAt[p][0] * g_cfg.hudSpread * kDeg), ay = tanf(kAt[p][1] * g_cfg.hudSpread * kDeg);
         float sx = p % 3 == 0 ? 0.5f : p % 3 == 1 ? 0 : -0.5f, sy = kParts[p].bottom ? 0.5f : -0.5f;
         V3 at = QRot(rel, V3{ax + sx * w, ay + sy * h, -1} * d);
@@ -333,27 +402,34 @@ int HudQuads(const HudView& v, HudQuad* out)
         q.sx = w * d;
         q.sy = h * d;
     }
-    /* beside the map on the forearm (or held up): the compass over it, your health and what you carry under it, then the
-     * objectives - each part's drawn edge only */
+    /* Beside the map: the compass over it, your health and what you carry under it, then the objectives - each part's drawn edge only. Held up
+     * in front of you, flat. On the forearm (0.42) folded round it like the plates of a bracer, each leaning back from the one before: up to
+     * 0.41 they stood in one tall sheet across the arm, 25 cm of it in the air. One that has turned away from you is not drawn. */
     if (v.parts >> 8 && v.panel)
     {
-        Q pq = ToQ(v.panelPose.orientation);
-        V3 up = QRot(pq, {0, 1, 0}), centre = ToV(v.panelPose.position);
-        float above = v.panelH * 0.5f + 0.004f, below = -above;
-        static const struct { int part; float top, bottom; } kArm[] = {{P_TOP, 0, 0.42f}, {P_BOTTOM_LEFT, 0.55f, 1}, {P_TOP_RIGHT, 0, 0.8f}};
-        for (auto& a : kArm)
+        bool fold = v.panelW < 0.3f;
+        Q fq = ToQ(v.panelPose.orientation);
+        V3 along = QRot(fq, {1, 0, 0}), over = QRot(fq, {0, 1, 0}), out_ = QRot(fq, {0, 0, 1}), eye = ToV(v.head.position), mid = ToV(v.panelPose.position);
+        V3 edge[2] = {mid + over * (v.panelH * 0.5f + 0.003f), mid - over * (v.panelH * 0.5f + 0.003f)};
+        static const struct { int part; float top, bottom; int side; float lean, wide; } kFold[] = {
+            {P_TOP, 0, 0.42f, 0, 36, 1}, {P_BOTTOM_LEFT, 0.55f, 1, 1, 32, 1}, {P_TOP_RIGHT, 0, 0.8f, 1, 62, 0.86f}};
+        for (auto& a : kFold)
         {
             if (!(v.parts >> (8 + a.part) & 1)) continue;
-            HudQuad& q = out[n++];
+            HudQuad q;
             Quad(&q, v.w, v.h, a.part, a.top, a.bottom);
-            q.sx = v.panelW;
+            q.sx = v.panelW * (fold ? a.wide : 1);
             q.sy = q.sx * (float)q.h / (float)q.w;
-            float y = a.part == P_TOP ? above + q.sy * 0.5f : below - q.sy * 0.5f;
-            if (a.part == P_TOP) above += q.sy; else below -= q.sy;
-            V3 at = centre + up * y;
+            float t = fold ? a.lean * kDeg : 0;
+            V3 way = over * ((a.side ? -1.0f : 1.0f) * cosf(t)) - out_ * sinf(t), face = out_ * cosf(t) + over * ((a.side ? -1.0f : 1.0f) * sinf(t));
+            V3 at = edge[a.side] + way * (q.sy * 0.5f);
+            edge[a.side] = edge[a.side] + way * (q.sy + 0.003f);
+            if (fold && Dot(face, Norm(eye - at)) < 0.15f) continue;
             q.inView = false;
-            q.pose = {v.panelPose.orientation, {at.x, at.y, at.z}};
+            q.pose = Pose(along, Norm(Cross(face, along)), face, at);
+            out[n++] = q;
         }
+        return n;
     }
     return n;
 }
@@ -373,7 +449,39 @@ static void Rounded(Canvas& c, float x0, float y0, float x1, float y1, float r, 
         }
 }
 
-static void DrawGun(const Ammo& a, bool blink)
+/* ---- kills: the mission's count, and the combo - kills each less than 3.5 s after the last (the user: "can you add the
+ * combokill counter to the arm pad or ammo?") ---- */
+static int g_killsTotal, g_comboCount, g_comboBest;
+static double g_lastKillAt = -10;
+static const double kComboGap = 3.5;
+void HudKill(int added, int total)
+{
+    if (added <= 0) return;
+    double now = NowSeconds();
+    if (total < g_killsTotal) g_comboBest = 0; /* (a new mission: its stats start again) */
+    g_killsTotal = total;
+    int was = g_comboCount;
+    g_comboCount = now - g_lastKillAt < kComboGap ? g_comboCount + added : added;
+    g_lastKillAt = now;
+    if (g_comboCount > g_comboBest) g_comboBest = g_comboCount;
+    if (g_comboCount / 5 > was / 5) XrHaptic(1, 0.35f, 0.05f); /* (every fifth in a row: a tap on the gun hand) */
+    static int logs;
+    if (g_comboCount >= 5 && g_comboCount / 5 > was / 5 && logs++ < 40) LOG("kills: a combo of %d (%d this mission, best combo %d)", g_comboCount, total, g_comboBest);
+}
+int HudCombo(float* left)
+{
+    double age = NowSeconds() - g_lastKillAt;
+    if (g_comboCount < 2 || age >= kComboGap) { *left = 0; return 0; }
+    *left = (float)(1 - age / kComboGap);
+    return g_comboCount;
+}
+void HudKillStats(int* total, int* best)
+{
+    *total = GameState() == HF_STATE_MISSION ? g_killsTotal : 0;
+    *best = g_comboBest;
+}
+
+static void DrawGun(const Ammo& a, bool blink, int combo, float comboLeft)
 {
     Canvas c = {g_gunPx, kOverlayPx[OVL_GUN][0], kOverlayPx[OVL_GUN][1]};
     const uint32_t white = RGBA(244, 248, 250, 255), grey = RGBA(170, 182, 188, 255), yellow = RGBA(255, 228, 0, 255), amber = RGBA(255, 170, 40, 255),
@@ -421,6 +529,17 @@ static void DrawGun(const Ammo& a, bool blink)
     /* how full */
     Rounded(c, 16, 92, (float)c.w - 16, 108, 5, RGBA(40, 48, 54, 220));
     if (fill > 0.01f) Rounded(c, 16, 92, 16 + fmaxf((float)(c.w - 32) * fill, 10), 108, 5, col);
+    /* the combo, under it while it lasts: its count, and the time left to keep it going */
+    if (combo >= 2)
+    {
+        char n[16];
+        snprintf(n, sizeof n, "X%d", combo);
+        uint32_t hot = combo >= 10 ? RGBA(255, 96, 60, 255) : combo >= 5 ? amber : yellow;
+        TextPx(c, 16, 122, "COMBO", 22, grey);
+        TextPx(c, c.w - 16 - TextPxWidth(n, 34), 116, n, 34, hot);
+        Rounded(c, 16, 154, (float)c.w - 16, 160, 3, RGBA(40, 48, 54, 220));
+        Rounded(c, 16, 154, 16 + fmaxf((float)(c.w - 32) * Clampf(comboLeft, 0, 1), 6), 160, 3, hot);
+    }
 }
 
 /* the game thread, each frame of play: which parts show (its push takes it), and the gun's counter */
@@ -428,6 +547,7 @@ uint32_t HudTick(const HudInput& in)
 {
     static Ammo a, drawn;
     static bool drawnBlink, have, counted;
+    static int drawnCombo, drawnLeft;
     static double next;
     bool gun = in.gun && g_cfg.hud != HUD_GAME && g_cfg.gunCounter;
     if (gun && NowSeconds() >= next) { next = NowSeconds() + 0.05; counted = WeaponsHeldAmmo(&a); }
@@ -435,16 +555,20 @@ uint32_t HudTick(const HudInput& in)
     if (counted)
     {
         bool blink = (a.kind == AMMO_HEAT ? !a.locked : a.rounds > 0) || fmod(NowSeconds(), 0.5) < 0.3;
-        if (!have || memcmp(&a, &drawn, sizeof a) || blink != drawnBlink)
+        float left;
+        int combo = HudCombo(&left), leftStep = (int)(left * 40);
+        if (!have || memcmp(&a, &drawn, sizeof a) || blink != drawnBlink || combo != drawnCombo || leftStep != drawnLeft)
         {
             have = true;
             drawn = a;
             drawnBlink = blink;
-            DrawGun(a, blink);
+            drawnCombo = combo;
+            drawnLeft = leftStep;
+            DrawGun(a, blink, combo, left);
             XrSetOverlayImage(OVL_GUN, g_gunPx);
         }
         /* at the gun's left side, over the grip, turned to the eye: beside the sights' line, never in it */
-        V3 at = in.grip + in.up * 0.055f + in.fwd * 0.03f - in.right * 0.06f;
+        V3 at = in.grip + in.up * 0.055f + in.fwd * 0.03f - in.right * (Lefty() ? -0.06f : 0.06f);
         V3 facing = Norm(in.eye - at, -in.fwd), right = Norm(Cross(in.up, facing), in.right), up = Cross(facing, right);
         /* with one picture for both eyes the gun has no depth: the counter goes out along its own line, as much bigger as it is
          * further, to where both eyes see it at one place, too */
@@ -470,7 +594,7 @@ void HudDump(const wchar_t* dir)
     int i = 0;
     for (auto& a : kShow)
     {
-        DrawGun(a, true);
+        DrawGun(a, true, i == 1 ? 7 : 0, 0.6f);
         wchar_t p[MAX_PATH];
         swprintf(p, MAX_PATH, L"%ls/gun%d.bmp", dir, i++);
         SaveBmp(p, g_gunPx, kOverlayPx[OVL_GUN][0], kOverlayPx[OVL_GUN][1]);

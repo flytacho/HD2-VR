@@ -19,6 +19,9 @@ static bool g_wristSolved[2];
 static int g_ikCount[2];
 static bool g_attachMoved[2];     /* the wield node was moved by an override last frame (the item to the left hand) */
 static bool g_clavMoved[2];       /* the collar bone turned this frame (a hand beyond the arm's reach) */
+static M3 g_lies[2];              /* each hand on its forearm, the arm hanging: the standing pose's */
+static bool g_liesKnown;
+static bool g_torsoDone, g_fingersDone; /* this frame's upper body under the head, the fingers set (below) */
 static uint32_t g_wantEntity;
 static ULONGLONG g_nextSearch;
 static bool g_dumped;
@@ -97,6 +100,14 @@ static bool Alive()
         g_avatar.entity = entity;
     }
     return alive;
+}
+
+int BodyNodeCount() { return g_nodeCount; }
+/* node is below (or is) top in his skeleton */
+bool BodyNodeUnder(int node, int top)
+{
+    for (int p = node, guard = 0; p >= 0 && guard < 128; p = Parent(p), guard++) if (p == top) return true;
+    return false;
 }
 
 bool BodyNodeWorld(int node, V3* position, M3* rotation)
@@ -369,8 +380,126 @@ bool BodyRefresh(uintptr_t world, V3 cameraPos)
 }
 
 /* Two-bone IK: the arm's wrist to wristTarget, the elbow bent towards pole; then the hand's rotation. */
+/* ---- as tall as you (0.42) ----
+ * HEIGHT only lifted the eye off the Helldiver's neck, and his shoulders, hips and reach stayed where they were. Now he is drawn out: every
+ * bone's place in its parent's frame - not the hands' and the head's own - is longer by the same share, so his legs, back and arms are as
+ * long as yours, and his armour, which hangs on the bones, goes along. Twice a frame: for the body pass, and again for the engine's
+ * world step, after the animation has written its poses anew. Each place is known before it is made longer, so nothing grows twice. */
+static float g_size = 1;                 /* this frame's share (1: as the game has him) */
+static const int kMaxBones = 160;
+static struct { bool on; V3 rest, made; float share; } g_bone[kMaxBones]; /* rest: its place when the skeleton was found; made: as last written */
+static uint32_t g_boneOf;                /* ... of this unit */
+static float g_armRest[2][2];            /* the upper arm's and the forearm's own lengths */
+static float g_reach[2] = {1, 1};        /* your arm's length against his, learnt as you reach out */
+static bool g_armLong[2];                /* this frame's arm is drawn out: its places go with its turns */
+static V3 g_wristAim[2];                 /* where the wrist was to go this frame (world) */
+static bool g_wristAimed[2];
+static uintptr_t SceneGraphBlock();
+
+static bool Near(V3 a, V3 b) { return fabsf(a.x - b.x) < 1e-5f && fabsf(a.y - b.y) < 1e-5f && fabsf(a.z - b.z) < 1e-5f; }
+static void KnowBones()
+{
+    if (g_boneOf == g_avatar.unit) return;
+    g_boneOf = g_avatar.unit;
+    memset(g_bone, 0, sizeof g_bone);
+    g_reach[0] = g_reach[1] = 1;
+    for (int i = 1; i < g_nodeCount && i < kMaxBones; i++)
+    {
+        const float* lp = g_eng.localPose(g_avatar.unit, i);
+        float p[12];
+        if (!lp || g_hf->read((uintptr_t)lp, p, sizeof p)) continue;
+        bool own = false; /* (the hands' and the head's own bones) */
+        for (int k = Parent(i), guard = 0; k >= 0 && guard < 64 && !own; k = Parent(k), guard++) own = k == g_avatar.head || k == g_avatar.arm[0][2] || k == g_avatar.arm[1][2];
+        g_bone[i].rest = g_bone[i].made = {p[9], p[10], p[11]};
+        g_bone[i].on = !own;
+    }
+    for (int h = 0; h < 2; h++)
+        for (int j = 0; j < 2; j++) { int n = g_avatar.arm[h][j + 1]; g_armRest[h][j] = n > 0 && n < kMaxBones ? Len(g_bone[n].rest) : 0; }
+}
+/* the local poses (64 bytes each: 3 x 3 turns, the place, the scale) drawn out, in place */
+static void DrawOut(uint8_t* local)
+{
+    for (int i = 1; i < g_nodeCount && i < kMaxBones; i++)
+    {
+        auto& b = g_bone[i];
+        if (!b.on) continue;
+        V3* p = (V3*)(local + (size_t)i * 0x40 + 36);
+        if (Near(*p, b.made) && !Near(b.made, b.rest)) continue; /* (still as it was made) */
+        if (Len(*p) > 1.6f * Len(b.rest) + 0.25f) continue;      /* (not a place of his bones: left alone) */
+        b.share = g_size;
+        b.made = *p * g_size;
+        *p = b.made;
+    }
+}
+void BodySize(float share)
+{
+    g_size = Clampf(share, 0.8f, 1.2f);
+    if (!g_avatar.skeleton || !Alive()) return;
+    KnowBones();
+    if (fabsf(g_size - 1) < 0.002f) { g_size = 1; return; }
+    uintptr_t sgb = SceneGraphBlock(), local = 0;
+    if (!sgb || g_hf->read(sgb + 0x10, &local, 8) || !local) return;
+    /* (an address of the game's own, written as the world step's hook writes it - once it reads as these poses) */
+    const float* lp = NULL;
+    const int looks[3] = {1, g_avatar.arm[1][1], g_avatar.head};
+    for (int n : looks)
+    {
+        float a[12], b[12];
+        const float* p = n > 0 && n < g_nodeCount ? g_eng.localPose(g_avatar.unit, n) : NULL;
+        bool same = p && !g_hf->read((uintptr_t)p, a, sizeof a) && !g_hf->read(local + (uintptr_t)n * 0x40, b, sizeof b);
+        for (int i = 0; i < 12 && same; i++) same = fabsf(a[i] - b[i]) < 1e-4f;
+        if (n == 1) lp = p;
+        if (same) continue;
+        static int logs;
+        if (logs++ < 5) LOG("body: his bones' own places are not where they were looked for (node %d): HEIGHT lifts the eye alone", n);
+        g_size = 1;
+        return;
+    }
+    /* (here through the engine's own function: it works out anew only what it is told has changed. Written straight into its poses, as the world
+     * step's hook may, the hips stayed where they were in this pass and not in the picture - the whole upper body 10 cm off in the lab) */
+    for (int i = 1; i < g_nodeCount && i < kMaxBones; i++)
+    {
+        auto& b = g_bone[i];
+        float pose[16];
+        if (!b.on || Len(b.rest) < 1e-4f || g_hf->read(local + (uintptr_t)i * 0x40, pose, sizeof pose)) continue;
+        V3 p = {pose[9], pose[10], pose[11]};
+        if (Near(p, b.made) && !Near(b.made, b.rest)) p = p * (1 / (b.share > 0 ? b.share : 1)); /* (as it was made last: back, and made anew) */
+        else if (Len(p) > 1.6f * Len(b.rest) + 0.25f) continue;
+        b.share = g_size;
+        b.made = p * g_size;
+        pose[9] = b.made.x; pose[10] = b.made.y; pose[11] = b.made.z;
+        g_eng.setLocalPose(g_avatar.unit, i, pose);
+    }
+    (void)lp;
+    void *world = g_eng.mainWorld(), *unit = UnitPtr();
+    if (world && unit) g_eng.updateUnit(world, unit);
+}
+float BodyShare() { return g_size; }
+/* how far the drawn hand is from where it was to be (world), once this frame's bones are drawn; false: not set this frame */
+bool BodyWristMiss(int hand, V3* miss)
+{
+    V3 w;
+    if (!g_wristAimed[hand] || !BodyNodeWorld(g_avatar.arm[hand][2], &w, NULL)) return false;
+    *miss = g_wristAim[hand] - w;
+    return true;
+}
+/* a bone's place along its own line: so far from its parent */
+static void PlaceAt(int node, float length)
+{
+    const float* lp = g_eng.localPose(g_avatar.unit, node);
+    float pose[16];
+    if (!lp || g_hf->read((uintptr_t)lp, pose, sizeof pose)) return;
+    V3 p = {pose[9], pose[10], pose[11]};
+    float l = Len(p);
+    if (l < 0.02f) return;
+    p = p * (length / l);
+    pose[9] = p.x; pose[10] = p.y; pose[11] = p.z;
+    g_eng.setLocalPose(g_avatar.unit, node, pose);
+}
+
 void BodySolveArm(int hand, V3 attachPos, const M3& attachRot, V3 bodyRight, V3 bodyForward, bool wrist)
 {
+    g_armLong[hand] = g_wristAimed[hand] = false;
     const int* arm = g_avatar.arm[hand];
     if (arm[0] < 0 || !Alive()) return;
     V3 S, E, W, A;
@@ -382,6 +511,9 @@ void BodySolveArm(int hand, V3 attachPos, const M3& attachRot, V3 bodyRight, V3 
      * the game holds it otherwise, and 0.10 then turned the hand to put the beacon's grip at the controller - the hand
      * pointed almost backwards. So the right hand keeps the weapon grip's relation, learnt while a weapon was out. */
     M3 attachLocal = MNormRows(MMul(ra, MT(rw)));                 /* attach in the hand's frame */
+    /* the hand on the forearm as it lies with the arm hanging (BodyCaptureRest) - not as this moment's animation bends it: with the stratagems'
+     * the forearm turned its screen, and the keys on it, away from you */
+    const M3 handLies = g_liesKnown ? g_lies[hand] : MNormRows(MMul(rw, MT(re)));
     V3 attachOffset = {Dot(A - W, rw.r[0]), Dot(A - W, rw.r[1]), Dot(A - W, rw.r[2])};
     static M3 gripLocal[2];
     static V3 gripOffset[2];
@@ -392,6 +524,8 @@ void BodySolveArm(int hand, V3 attachPos, const M3& attachRot, V3 bodyRight, V3 
     M3 handWant = MNormRows(MMul(MT(attachLocal), attachRot));     /* W_a = L_a * W_h  =>  W_h = L_a^T * W_a */
     V3 wristTarget = attachPos - VxM(attachOffset, handWant);
     if (wrist) { handWant = MNormRows(attachRot); wristTarget = attachPos; } /* (the wrist's own place given: a gun's left-hand joint) */
+    g_wristAim[hand] = wristTarget;
+    g_wristAimed[hand] = true;
 
     float a = Len(E - S), b = Len(W - E);
     if (a < 0.05f || b < 0.05f) return;
@@ -415,6 +549,33 @@ void BodySolveArm(int hand, V3 attachPos, const M3& attachRot, V3 bodyRight, V3 
             }
         }
     }
+    /* Your arm is not as long as his: reach further than he can, and his grows to it, for good - both its bones by the same share, so the elbow
+     * bends where yours does from then on (a third of a second to learn; 30% at most). A hand out of any arm's reach still stops short. */
+    float own = (g_armRest[hand][0] + g_armRest[hand][1]) * g_size;
+    if (own > 0.3f)
+    {
+        float need = Len(wristTarget - S) / (own * 0.985f);
+        /* (learnt only with his upper body under your head - not in the pod, a dive or thrown about - and from a reach held for half a second; let go
+         * again over a minute or two without one as long) */
+        static double longSince[2], before[2];
+        double now = NowSeconds();
+        float dt = Clampf((float)(now - before[hand]), 0, 0.1f);
+        before[hand] = now;
+        if (wrist || !g_torsoDone || need < g_reach[hand] + 0.01f || need > 1.35f) longSince[hand] = now;
+        else if (now - longSince[hand] > 0.5) g_reach[hand] += (fminf(need, 1.2f) - g_reach[hand]) * Clampf(dt * 2, 0, 1);
+        g_reach[hand] += (1 - g_reach[hand]) * dt / 90;
+        float k = Clampf(fmaxf(g_reach[hand], need), 1, g_torsoDone ? 1.3f : 1.1f);
+        if (k > 1.004f)
+        {
+            PlaceAt(arm[1], g_armRest[hand][0] * g_size * k);
+            PlaceAt(arm[2], g_armRest[hand][1] * g_size * k);
+            void *world = g_eng.mainWorld(), *unit = UnitPtr();
+            if (world && unit) g_eng.updateUnit(world, unit);
+            g_armLong[hand] = true;
+            if (!BodyNodeWorld(arm[0], &S, &rs) || !BodyNodeWorld(arm[1], &E, &re) || !BodyNodeWorld(arm[2], &W, &rw)) return;
+            a = Len(E - S); b = Len(W - E);
+        }
+    }
     V3 toT = wristTarget - S;
     float d = Clampf(Len(toT), fabsf(a - b) + 0.01f, a + b - 0.001f);
     V3 dir = Norm(toT, Norm(W - S));
@@ -427,11 +588,21 @@ void BodySolveArm(int hand, V3 attachPos, const M3& attachRot, V3 bodyRight, V3 
 
     /* Upper arm: swing its bone onto the new elbow. */
     SetWorldRotation(arm[0], MRotRows(QFromTo(Norm(E - S), Norm(elbowWant - S)), rs));
-    /* Forearm: swing onto the wrist target. */
+    /* Forearm: swing onto the wrist target - and turned about its own length with the hand (0.42), as the two bones of a real one are: up to 0.41
+     * only the hand turned, the sleeve wrung thin at the wrist, and the armour's own screen stayed where the animation had it. How far: what
+     * the hand is turned beyond the way it lies on the forearm in the game's own pose, seven parts of eight. */
     V3 E2, W2;
     M3 re2;
     if (!BodyNodeWorld(arm[1], &E2, &re2) || !BodyNodeWorld(arm[2], &W2, NULL)) return;
-    SetWorldRotation(arm[1], MRotRows(QFromTo(Norm(W2 - E2), Norm(wristTarget - E2)), re2));
+    V3 along = Norm(wristTarget - E2, Norm(W2 - E2));
+    M3 swung = MRotRows(QFromTo(Norm(W2 - E2), along), re2), lies = MNormRows(MMul(handLies, swung));
+    Q turn = QMul(QFromAxes(handWant.r[0], handWant.r[1], handWant.r[2]), QConj(QFromAxes(lies.r[0], lies.r[1], lies.r[2])));
+    static float wrung[2];
+    float twist = 2 * atan2f(Dot({turn.x, turn.y, turn.z}, along), turn.w);
+    twist = wrung[hand] + WrapRad(twist - wrung[hand]); /* (no leap where a half turn either way is the same) */
+    if (fabsf(twist) > 200 * kDeg) twist = WrapRad(twist);
+    wrung[hand] = twist;
+    SetWorldRotation(arm[1], MNormRows(MRotRows(QAxisAngle(along, Clampf(twist, -140 * kDeg, 140 * kDeg) * 0.875f), swung)));
     /* Hand: the controller's orientation. */
     SetWorldRotation(arm[2], handWant);
 
@@ -476,7 +647,7 @@ static bool MoveNode(int node, V3 worldDelta)
  * 15-28 cm beyond its reach in missions) and the camera carried the animation's sway. Now the upper body takes the
  * standing pose (taken on the ship), turned to the chest's yaw, leaned at the lower spine and moved so that the head
  * bone lands under the eye. The legs keep the game's animation. */
-static bool g_torsoDone, g_fingersDone;
+static void LearnFlip(const M3& root);
 
 bool BodyCaptureRest()
 {
@@ -492,11 +663,19 @@ bool BodyCaptureRest()
         rest[i] = MNormRows(MMul(w, MT(rr)));
     }
     V3 d = head - root;
-    V3 hl = {Dot(d, rr.r[0]), Dot(d, rr.r[1]), Dot(d, rr.r[2])};
+    V3 hl = V3{Dot(d, rr.r[0]), Dot(d, rr.r[1]), Dot(d, rr.r[2])} * (1 / g_size);
     if (hl.z < 1.3f || hl.z > 2.3f || fabsf(hl.x) > 0.25f || fabsf(hl.y) > 0.25f) return false; /* not standing */
     memcpy(g_torsoRest, rest, sizeof rest);
     g_headRest = hl;
     g_restOk = true;
+    LearnFlip(rr);
+    g_liesKnown = true;
+    for (int h = 0; h < 2; h++)
+    {
+        M3 f, w;
+        if (BodyNodeWorld(g_avatar.arm[h][1], NULL, &f) && BodyNodeWorld(g_avatar.arm[h][2], NULL, &w)) g_lies[h] = MNormRows(MMul(w, MT(f)));
+        else g_liesKnown = false;
+    }
     g_restNodes = g_nodeCount;
     LOG("body: the standing pose for the torso: the head %.0f cm up, %.0f cm ahead, %.0f cm right of the feet", (double)(hl.z * 100),
         (double)(hl.y * 100), (double)(hl.x * 100));
@@ -504,7 +683,27 @@ bool BodyCaptureRest()
 }
 
 bool BodyRestKnown() { return g_restOk && g_torsoFound; }
-V3 BodyHeadRest() { return g_headRest; }
+/* His right wrist as his left one lies, seen in a mirror (both in one frame, its first axis to the right). The two hands' bones are each other's
+ * mirror pictures but for the sense of some axes: which, the standing pose says (BodyCaptureRest). */
+static float g_flip[3] = {1, -1, 1};
+M3 BodyMirrorWrist(const M3& left)
+{
+    M3 m;
+    for (int i = 0; i < 3; i++) m.r[i] = V3{-left.r[i].x, left.r[i].y, left.r[i].z} * g_flip[i];
+    return m;
+}
+static void LearnFlip(const M3& root)
+{
+    M3 w[2];
+    for (int h = 0; h < 2; h++) if (!BodyNodeWorld(g_avatar.arm[h][2], NULL, &w[h])) return;
+    M3 l = MMul(w[0], MT(root)), r = MMul(w[1], MT(root));
+    float d[3], f[3];
+    for (int i = 0; i < 3; i++) { d[i] = Dot(r.r[i], V3{-l.r[i].x, l.r[i].y, l.r[i].z}); f[i] = d[i] < 0 ? -1.0f : 1.0f; }
+    LOG("body: the right wrist against the left one's mirror picture: %.2f %.2f %.2f", (double)d[0], (double)d[1], (double)d[2]);
+    if (f[0] * f[1] * f[2] < 0) memcpy(g_flip, f, sizeof g_flip); /* (a mirror picture turned back into a hand: an odd number of axes) */
+}
+V3 BodyHeadRest() { return g_headRest * g_size; }
+float BodyHeadTall() { return g_headRest.z; }
 
 static float g_torsoLean, g_torsoShift; /* stats: degrees and metres, summed */
 static float g_torsoSpine, g_torsoGap;  /* stats: the lower spine's horizontal distance from the feet, the head's from its target before the lean */
@@ -614,6 +813,27 @@ bool BodyAttachWorld(int hand, V3* p, M3* r)
     return a >= 0 && BodyNodeWorld(a, p, r);
 }
 
+/* lab: each bone as the body pass left it against as it is drawn: the first of a line that is off */
+static V3 g_keep[kMaxBones];
+void BodyLabKeep() { for (int i = 0; i < g_nodeCount && i < kMaxBones; i++) if (!BodyNodeWorld(i, &g_keep[i], NULL)) g_keep[i] = {0, 0, 0}; }
+void BodyLabDrift()
+{
+    char line[400] = "";
+    int used = 0;
+    V3 r;
+    if (!BodyNodeWorld(0, &r, NULL)) return;
+    V3 root = r - g_keep[0];
+    for (int i = 1; i < g_nodeCount && i < kMaxBones && used < 330; i++)
+    {
+        V3 p, q;
+        int up = Parent(i);
+        if (Len(g_keep[i]) < 0.01f || !BodyNodeWorld(i, &p, NULL) || up < 0 || !BodyNodeWorld(up, &q, NULL)) continue;
+        float off = Len(p - g_keep[i] - root), above = Len(q - g_keep[up] - root);
+        if (off > 0.01f && above < 0.01f) used += snprintf(line + used, sizeof line - (size_t)used, " %d:%d %.1f cm (place %.3f, was %.3f)", i, up, (double)(off * 100), (double)Len(p - q), (double)Len(g_keep[i] - g_keep[up]));
+    }
+    LOG("lab: bones off between the body pass and the picture:%s", used ? line : " none");
+}
+
 /* ---- arm overrides for the engine's world-from-local step ----
  * The scene update re-applies the animation's local poses in its jobs and then works out world matrices from them
  * (0x596600 / 0x596F80) - after any point a mod can reach from the game thread. So the IK runs on the game thread before
@@ -637,12 +857,64 @@ static struct { bool on; V3 pos; M3 rot; } g_item[2];
 void BodyItemToLeft(bool on, V3 attachPos, const M3& attachRot) { g_item[1] = {on, attachPos, attachRot}; }
 void BodyItemToRight(bool on, V3 attachPos, const M3& attachRot) { g_item[0] = {on, attachPos, attachRot}; }
 
-static uintptr_t SceneGraphBlock()
+static uintptr_t SceneGraphOf(uintptr_t unit)
 {
-    uintptr_t unit = (uintptr_t)UnitPtr(), table = 0, graph = 0;
+    uintptr_t table = 0, graph = 0;
     if (!unit || g_hf->read(unit, &table, 8) || g_hf->read(table + 0xE8, &graph, 8) || !graph) return 0;
     uintptr_t sg = ((uintptr_t(*)(uintptr_t))graph)(unit);
     return sg ? sg + 0x10 : 0;
+}
+static uintptr_t SceneGraphBlock() { return SceneGraphOf((uintptr_t)UnitPtr()); }
+
+/* (0.44) One node of the held gun's own put elsewhere - its magazine in the other hand while it is reloaded by hand (game.cpp): its
+ * local pose written in at the gun's world step, as the Helldiver's bones are, two copies by turns. 15 floats: the rotation's rows,
+ * the place, the scale - as the engine keeps a local pose. */
+struct GunNode { uintptr_t sg = 0, local = 0; int node = -1; float v[15] = {}; };
+static GunNode g_gunNode[2];
+static volatile LONG g_gunFront, g_gunOn;
+static M3 MInverse(const M3& m)
+{
+    V3 a = m.r[0], b = m.r[1], c = m.r[2];
+    V3 x = Cross(b, c), y = Cross(c, a), z = Cross(a, b);
+    float det = Dot(a, x);
+    if (fabsf(det) < 1e-12f) return {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    float k = 1.0f / det;
+    /* (the inverse's columns are x, y, z over the determinant: its rows are theirs taken across) */
+    return MT({{x * k, y * k, z * k}});
+}
+bool BodyGunNodePose(uint32_t unit, int node, int parent, V3 pos, const M3& rot, float scale, float* v)
+{
+    const float* pw = unit && parent >= 0 && node >= 0 ? g_eng.worldPose(unit, parent) : NULL;
+    float w[16];
+    if (!pw || g_hf->read((uintptr_t)pw, w, sizeof w) || !(fabsf(w[12]) < 1e6f)) return false;
+    /* a child's world = its local (rows scaled, then the place) times its parent's world, rows as vectors: so local = world times the
+     * parent's inverse */
+    M3 p = {{{w[0], w[1], w[2]}, {w[4], w[5], w[6]}, {w[8], w[9], w[10]}}};
+    M3 pi = MInverse(p);
+    for (int r = 0; r < 3; r++)
+    {
+        V3 l = VxM(rot.r[r] * scale, pi);
+        float s = Len(l);
+        V3 u = s > 1e-9f ? l * (1.0f / s) : V3{r == 0 ? 1.0f : 0, r == 1 ? 1.0f : 0, r == 2 ? 1.0f : 0};
+        v[r * 3] = u.x; v[r * 3 + 1] = u.y; v[r * 3 + 2] = u.z;
+        v[12 + r] = s;
+    }
+    V3 lp = VxM(pos - V3{w[12], w[13], w[14]}, pi);
+    v[9] = lp.x; v[10] = lp.y; v[11] = lp.z;
+    return true;
+}
+void BodyGunNodeSet(uint32_t unit, int node, const float* v)
+{
+    uintptr_t u = v && unit && node >= 0 ? (uintptr_t)g_eng.unitFromHandle(unit) : 0, sgb = u ? SceneGraphOf(u) : 0, local = 0;
+    if (!sgb || g_hf->read(sgb + 0x10, &local, 8) || !local) { InterlockedExchange(&g_gunOn, 0); return; }
+    LONG back = 1 - g_gunFront;
+    GunNode& g = g_gunNode[back];
+    g.sg = sgb;
+    g.local = local;
+    g.node = node;
+    memcpy(g.v, v, sizeof g.v);
+    InterlockedExchange(&g_gunFront, back);
+    InterlockedExchange(&g_gunOn, 1);
 }
 
 void BodyCaptureOverrides()
@@ -660,7 +932,7 @@ void BodyCaptureOverrides()
         int clav = g_clavMoved[h] && !g_torsoDone ? Parent(g_avatar.arm[h][0]) : -1;
         if (clav >= 0) { nodes[count] = clav; floats[count++] = 9; }
         g_clavMoved[h] = false;
-        for (int j = 0; j < 3; j++) { nodes[count] = g_avatar.arm[h][j]; floats[count++] = 9; }
+        for (int j = 0; j < 3; j++) { nodes[count] = g_avatar.arm[h][j]; floats[count++] = j && g_armLong[h] ? 12 : 9; }
     }
     if (g_fingersDone)
         for (int f = 0; f < 5; f++)
@@ -682,6 +954,7 @@ void BodyCaptureOverrides()
     for (int h = 0; h < 2; h++)
     {
         int attach = g_avatar.arm[h][3];
+        if (g_item[h].on && !g_wristSolved[h]) g_wristSolved[h] = BodyNodeWorld(g_avatar.arm[h][2], &g_wristPos[h], &g_wristRot[h]); /* (that arm as the game has it) */
         g_attachMoved[h] = g_item[h].on && g_wristSolved[h] && attach >= 0 && n < kMaxOverrides;
         if (g_attachMoved[h])
         {
@@ -718,12 +991,39 @@ void BodyClearOverrides()
     InterlockedExchange(&g_ovrFront, back);
 }
 
+/* (0.44) the bones teammates are told of (netbody.cpp): the torso's and both arms', as the pass turns them; the two hands' attach nodes
+ * name the skeleton */
+int BodySyncNodes(int* out, int max, int attach[2])
+{
+    attach[0] = g_avatar.arm[0][3];
+    attach[1] = g_avatar.arm[1][3];
+    if (!g_avatar.skeleton || attach[0] < 0 || attach[1] < 0 || !Alive()) return 0;
+    int n = 0;
+    if (g_torsoFound)
+        for (int i = 0; i < T_COUNT && n < max; i++) if (g_torso[i] >= 0) out[n++] = g_torso[i];
+    for (int h = 0; h < 2; h++)
+        for (int j = 0; j < 3 && n < max; j++) if (g_avatar.arm[h][j] >= 0) out[n++] = g_avatar.arm[h][j];
+    return n;
+}
+
+static void ApplyOwn(void* sg, void* local);
 void BodyApplyOverrides(void* sg, void* local)
 {
+    ApplyOwn(sg, local);
+    NetBodyApply(sg, local); /* (teammates' bodies; the lab's loop: after this one's own, so it shows) */
+}
+static void ApplyOwn(void* sg, void* local)
+{
+    if (g_gunOn && sg && local)
+    {
+        const GunNode& g = g_gunNode[g_gunFront];
+        if ((uintptr_t)sg == g.sg && (uintptr_t)local == g.local && g.node >= 0) { memcpy((uint8_t*)local + (size_t)g.node * 0x40, g.v, sizeof g.v); return; }
+    }
     if (!sg || !local || (uintptr_t)sg != g_ovrSg) return;
     if (!g_ovrLocal || (uintptr_t)local != g_ovrLocal) { InterlockedIncrement(&g_ovrMismatch); return; }
     LONG f = g_ovrFront;
     int n = g_ovrCount[f];
+    if (n && g_size != 1) DrawOut((uint8_t*)local);
     for (int i = 0; i < n; i++) memcpy((uint8_t*)local + (size_t)g_ovr[f][i].node * 0x40, g_ovr[f][i].v, (size_t)g_ovr[f][i].floats * sizeof(float));
 }
 
@@ -738,6 +1038,49 @@ bool BodyUpdate()
     return true;
 }
 
+void BodyNear(NearBodies* out)
+{
+    *out = NearBodies();
+    GunPoints gun;
+    WeaponsGunPoints(&gun);
+    if (gun.haveRoot)
+    {
+        NearBody& g = out->of[NEAR_GUN];
+        g.id = gun.unit; g.at = gun.root; g.rot = gun.rot;
+        if (WeaponsHeld().melee) { g.a = gun.root - gun.rot.r[2] * 0.15f; g.b = gun.root + gun.rot.r[2] * 1.05f; g.r = 0.14f; }
+        else
+        {
+            g.a = gun.root - gun.fwd * 0.32f + gun.rot.r[2] * 0.08f;
+            g.b = gun.haveMuzzle ? gun.muzzle + gun.fwd * 0.04f : gun.root + gun.fwd * 0.6f + gun.rot.r[2] * 0.1f;
+            g.r = 0.17f;
+        }
+    }
+    if (!g_avatar.skeleton || !Alive()) return;
+    for (int h = 0; h < 2; h++)
+    {
+        const int* arm = g_avatar.arm[h];
+        V3 S, E, W, A;
+        M3 rs, re, rw;
+        if (arm[0] < 0 || !BodyNodeWorld(arm[0], &S, &rs) || !BodyNodeWorld(arm[1], &E, &re) || !BodyNodeWorld(arm[2], &W, &rw)) continue;
+        /* (the hand lies on from the forearm, the attach node says nothing while it holds something for the other hand) */
+        V3 palm = arm[3] >= 0 && BodyNodeWorld(arm[3], &A, NULL) && Len(A - W) < 0.2f && Len(A - W) > 0.03f ? Norm(A - W) : Norm(W - E);
+        NearBody* b = &out->of[h ? NEAR_RHAND : NEAR_LHAND];
+        b[0].id = b[1].id = b[2].id = g_avatar.unit;
+        b[0].at = W; b[0].rot = rw; b[0].a = W; b[0].b = W + palm * 0.17f; b[0].r = 0.09f;
+        b[1].at = E; b[1].rot = re; b[1].a = E; b[1].b = W; b[1].r = 0.09f;
+        b[2].at = S; b[2].rot = rs; b[2].a = S; b[2].b = E; b[2].r = 0.12f;
+    }
+    int chest = g_avatar.arm[1][0] >= 0 ? Parent(Parent(g_avatar.arm[1][0])) : -1;
+    V3 C;
+    M3 rc;
+    if (chest > 0 && BodyNodeWorld(chest, &C, &rc))
+    {
+        NearBody& b = out->of[NEAR_CHEST];
+        b.id = g_avatar.unit; b.at = C; b.rot = rc; b.a = C - V3{0, 0, 0.35f}; b.b = C + V3{0, 0, 0.12f}; b.r = 0.28f;
+    }
+}
+
+bool BodyForearmTurn(int hand, M3* rot) { return g_avatar.arm[hand][1] >= 0 && BodyNodeWorld(g_avatar.arm[hand][1], NULL, rot); }
 bool BodyForearm(int hand, V3* elbow, V3* wrist)
 {
     const int* arm = g_avatar.arm[hand];

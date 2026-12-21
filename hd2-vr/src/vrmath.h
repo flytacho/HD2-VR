@@ -77,6 +77,11 @@ static inline Q QFromTo(V3 a, V3 b)
     return QNorm({c.x, c.y, c.z, 1.0f + d});
 }
 
+/* How far a picture reaches from straight ahead: the tangents to its left, right, lower and upper edge, each counted
+ * outwards (a symmetric picture: l == r, b == t). */
+struct Span { float l = 1, r = 1, b = 1, t = 1; };
+static inline Span SpanOf(float verticalFov, float aspect) { float t = tanf(verticalFov * 0.5f); return {t * aspect, t * aspect, t, t}; }
+
 /* 3x3 rotation as rows (right, forward, up in the game's convention). */
 struct M3 { V3 r[3]; };
 static inline V3 VxM(V3 v, const M3& m) { return m.r[0] * v.x + m.r[1] * v.y + m.r[2] * v.z; }

@@ -3,7 +3,7 @@
  * The game keeps a list of its terminals and one of its "minigames" (a code to enter, a dish to turn, a valve) with who is at
  * each. Y at one takes it, as everywhere; from the moment your Helldiver is in one of the lists the controllers work it, and
  * nothing else of play, until it is not any more:
- *   a hand        closed (its grip) and turned, as on a wheel: right round is right, left round left - a valve, a dish
+ *   a hand        closed (its grip) and twisted, as on a valve's wheel: right held while it turns clockwise, left the other way
  *   either stick  the arrows, held for as long as the stick is. The game reads nothing else at any of its minigames: the actions
  *                 a stratagem's code is made of, for a dish's left and right too. (Up to 0.29 a dish got the walking keys, which
  *                 are those arrows only with the game's default keys.)
@@ -14,7 +14,7 @@
  * turns the controllers into an Xbox pad, and 0.8 s later the mod presses the pad's A for you. Right stick: the D-pad; left stick: the
  * pad's; A, B: the pad's; Y twice again ends it, as do walking off (the left stick pushed and 1 m covered), a menu, the stratagems.
  *
- * A card floats below your view with the controls while either is on, and shows each arrow as it goes. */
+ * A card floats above the terminal, over the horizon, with the controls while either is on, and shows each arrow as it goes. */
 #include "common.h"
 #include "draw.h"
 
@@ -31,7 +31,7 @@ static XrPosef g_cardPose;
 static bool g_cardPlaced;
 
 static int g_at; /* what the Helldiver is at, by the game's own lists */
-enum { AT_NOTHING, AT_TERMINAL, AT_MINIGAME };
+enum { AT_NOTHING, AT_TERMINAL, AT_MINIGAME, AT_VALVE };
 bool TerminalActive() { return g_at || g_active || g_labOn; }
 bool TerminalTaken() { return g_at != AT_NOTHING; }
 
@@ -58,8 +58,11 @@ static void HoldArrow(int dir)
     if (dir >= 0) InputHold(g_cfg.*kArrows[dir], true);
 }
 
+static bool g_placeKnown;
+static V3 g_place;          /* what he is at: its unit's place (world) */
 static int At(uint32_t me)
 {
+    g_placeKnown = false;
     static const struct { uint32_t manager, count, list, step, who; int what; } kLists[] =
         {{0x3326DD0, 0x18, 0x50, 0x38, 0, AT_TERMINAL}, {0x3326700, 0x20, 0x58, 0x1470, 0x1458, AT_MINIGAME}};
     static uintptr_t game;
@@ -77,7 +80,17 @@ static int At(uint32_t me)
         uint32_t n = 0, who = 0;
         if (g_hf->read(game + l.manager, &manager, 8) || !manager || g_hf->read(manager + l.count, &n, 4) || n > 256 || g_hf->read(manager + l.list, &list, 8) || !list) continue;
         for (uint32_t i = 0; i < n; i++)
-            if (!g_hf->read(list + (uintptr_t)i * l.step + l.who, &who, 4) && who == me) return l.what;
+            if (!g_hf->read(list + (uintptr_t)i * l.step + l.who, &who, 4) && who == me)
+            {
+                /* (beside each row, its entity's descriptor: the unit at +12) */
+                uintptr_t ds = 0, d = 0;
+                uint32_t unit = 0;
+                float w[16];
+                const float* m = !g_hf->read(manager + (l.what == AT_MINIGAME ? 0x48 : 0x40), &ds, 8) && ds && !g_hf->read(ds + 8ull * i, &d, 8) && d && !g_hf->read(d + 12, &unit, 4) && unit &&
+                    (!g_eng.alive || (g_eng.alive(unit) & 0xFF)) && g_eng.unitFromHandle(unit) ? g_eng.worldPose(unit, 0) : NULL;
+                if (m && !g_hf->read((uintptr_t)m, w, sizeof w)) { g_place = {w[12], w[13], w[14]}; g_placeKnown = true; }
+                return l.what;
+            }
     }
     return AT_NOTHING;
 }
@@ -123,13 +136,48 @@ void TerminalLab(bool on)
 void TerminalUpdate(const TerminalSense& s)
 {
     int at = s.mission ? At(g_avatar.entity) : AT_NOTHING;
+    /* (0.43) A valve is in neither list. What it does is plain: after Y the game takes the gun out of his hands and he holds the wheel,
+     * for as long as it turns - a pick-up takes it for a second at most (the user's 0.42 missions: 0.5 to 1.1 s; at the valves 6 and 8 s).
+     * So: his hands taken for 1.3 s, starting within a second of Y or a reach, and the stick left alone - a valve. */
+    {
+        static double usedAt = -10, takenSince = -1;
+        static bool valve, spoiled;
+        if (s.used) usedAt = s.now;
+        if (s.used && spoiled && takenSince >= 0 && s.now - takenSince < 0.4 && !s.stickPushed) spoiled = false; /* (the use a moment after) */
+        if (!s.mission || !s.handsTaken)
+        {
+            static int logs;
+            if (takenSince >= 0 && logs++ < 80) LOG("interact: his hands free again after %.1f s%s", s.now - takenSince, s.mission ? "" : " (out of play)");
+            takenSince = -1;
+            valve = spoiled = false;
+        }
+        else
+        {
+            static int logs;
+            if (takenSince < 0)
+            {
+                takenSince = s.now;
+                spoiled = s.now - usedAt > 1.0;
+                if (logs++ < 80) LOG("interact: his hands taken %.1f s after Y or a reach%s", s.now - usedAt, spoiled ? ": no valve (not just used)" : "");
+            }
+            if (s.stickPushed && !spoiled) { if (logs++ < 80) LOG("interact: the stick pushed: no valve"); valve = false, spoiled = true; }
+            else if (!valve && !spoiled && s.now - takenSince > 1.3) valve = true;
+        }
+        if (!at && valve) at = AT_VALVE;
+    }
     if (at != g_at)
     {
         if (at && !g_at) { g_cardPlaced = false; g_lastArrow = -1; XrHaptic(0, 0.5f, 0.1f); XrHaptic(1, 0.5f, 0.1f); }
-        LOG("interact: %s", at == AT_TERMINAL ? "at a terminal: the sticks are arrows" : at ? "at a dish, a valve, a code: the sticks are arrows" : "left it: the controllers play again");
+        LOG("interact: %s", at == AT_TERMINAL ? "at a terminal: the sticks are arrows" : at == AT_VALVE ? "at a valve (the gun out of his hands after Y): the left grip turns it left, the right grip right" : at ? "at a dish, a valve, a code: the sticks are arrows" : "left it: the controllers play again");
         g_at = at;
         g_active = false; /* (Y twice by habit: not needed here) */
-        if (!at) { HoldArrow(-1); Quiet(); }
+        if (!at)
+        {
+            HoldArrow(-1);
+            if (g_cfg.keyRight.code != g_cfg.keyArrowRight.code) InputHold(g_cfg.keyRight, false);
+            if (g_cfg.keyLeft.code != g_cfg.keyArrowLeft.code) InputHold(g_cfg.keyLeft, false);
+            Quiet();
+        }
     }
     if (g_at) { g_yAt = -10; return; }
     /* Y twice within 0.45 s (a third Y starts the next pair) */
@@ -163,9 +211,10 @@ static void DrawCard(double now)
     Frame(c, 0, 0, c.w, c.h, 3, RGBA(120, 200, 235, 220));
     const uint32_t title = RGBA(150, 230, 255, 255), text = RGBA(230, 236, 240, 255), key = RGBA(255, 228, 0, 255);
     Text(c, 14, 12, "INTERACTION MODE", 3, title);
-    static const char* const kTaken[5][2] = {{"STICK", "ARROWS"}, {"ARM PAD", "ARROW KEYS"}, {"GRIP", "TURN THE HAND"}, {"Y / A", "USE, LEAVE"}, {"B", "BACK"}};
-    static const char* const kByHand[5][2] = {{"R STICK", "ARROWS (D-PAD)"}, {"ARM PAD", "ARROW KEYS"}, {"A / B", "USE / BACK"}, {"L STICK", "WALK OFF"}, {"Y Y", "LEAVE"}};
-    const auto& rows = g_at ? kTaken : kByHand;
+    static const char* const kTaken[5][2] = {{"STICK", "ARROWS"}, {"ARM PAD", "ARROW KEYS"}, {"GRIP", "TWIST: VALVES"}, {"Y / A", "USE, LEAVE"}, {"B", "BACK"}};
+    static const char* const kByHand[5][2] = {{"R STICK", "ARROWS (D-PAD)"}, {"GRIP", "TWIST: VALVES"}, {"A / B", "USE / BACK"}, {"L STICK", "WALK OFF"}, {"Y Y", "LEAVE"}};
+    static const char* const kValve[5][2] = {{"L GRIP", "TURN LEFT"}, {"R GRIP", "TURN RIGHT"}, {"Y", "LET GO"}, {"L STICK", "WALK OFF"}, {"", ""}};
+    const auto& rows = g_at == AT_VALVE ? kValve : g_at ? kTaken : kByHand;
     for (int i = 0; i < 5; i++)
     {
         Text(c, 14, 54 + 28 * i, rows[i][0], 2, key);
@@ -200,37 +249,113 @@ void TerminalFrame(const InputState& in, double now)
             if (logs++ < 60) LOG("interact: %s", d == 0 ? "up" : d == 1 ? "right" : d == 2 ? "down" : "left");
         }
     }
-    if (g_at)
+    /* A hand closed and twisted, as on a valve's wheel. The game turns a valve while a movement key is held - right opens it,
+     * two turns (wiki: Activate Oil Pumps) - so while a closed hand twists clockwise (as you look along it) faster than 25
+     * degrees a second, right is held - the movement key and the arrow - anticlockwise left, and half a second on after it
+     * stops: twist, open the hand, turn it back, close it and twist again, and the valve goes on turning. A tick in the hand
+     * every 30 degrees. The twist is measured frame to frame about the hand's own pointing, whichever way it points. Up to
+     * 0.34 a closed hand had to turn a whole quarter at once for one arrow tap: the user's mission had not one - a wrist
+     * twists 60 degrees or so - and the valves were turned with the sticks ("not very intuitive for the players"). */
+    /* (0.42) Or the closed hand goes round the wheel, as you would turn a big one: about the valve's own middle where the game says it is, between
+     * the two hands with both closed, else a wheel's breadth inward of where the one hand took hold. */
+    int twistDir = -1;
     {
-        /* a hand turning, as on a wheel: the arrow held while it turns (right round: right), a tick in the hand every 20 degrees */
+        static V3 wheel, was_[2];
+        static bool held[2], middle;
+        V3 p[2];
+        bool shut[2];
+        for (int h = 0; h < 2; h++) { p[h] = ToV(in.hand[h].grip.position); shut[h] = in.hand[h].valid && in.hand[h].squeeze > (held[h] ? 0.35f : 0.6f); }
+        V3 eye = ToV(in.head.position);
+        if (shut[0] != held[0] || shut[1] != held[1])
+        {
+            V3 at = g_placeKnown ? GameLocal(g_place) : V3{0, 0, 0}, hand = shut[1] ? p[1] : p[0];
+            middle = shut[0] || shut[1];
+            if (g_placeKnown && Len(V3{at.x - hand.x, 0, at.z - hand.z}) < 0.8f && fabsf(at.y - hand.y) < 0.5f) wheel = at;
+            else if (shut[0] && shut[1]) wheel = (p[0] + p[1]) * 0.5f;
+            else if (middle)
+            {
+                V3 ahead = Norm({hand.x - eye.x, 0, hand.z - eye.z}, {0, 0, -1}), side = {-ahead.z, 0, ahead.x};
+                wheel = hand + side * (ArmOf(shut[1] ? 1 : 0) == 1 ? -0.17f : 0.17f);
+            }
+            for (int h = 0; h < 2; h++) { held[h] = shut[h]; was_[h] = p[h]; }
+        }
+        V3 axis = Norm(wheel - eye, {0, 0, -1});
+        static double before;
+        float step = (float)Clampf((float)(now - before), 0, 0.1f);
+        before = now;
         static bool closed[2];
-        static float rollWas[2], ticked[2];
-        static double turningUntil;
-        static int turnDir = -1;
+        static Q was[2];
+        static float rate[2], tick[2];
+        static double twistUntil = -10, lastNow;
+        static int twistWay = -1;
+        float dt = (float)Clampf((float)(now - lastNow), 0, 0.1f);
+        lastNow = now;
         for (int h = 0; h < 2; h++)
         {
             const HandState& s = in.hand[h];
-            if (!s.valid || s.squeeze < (closed[h] ? 0.35f : 0.6f)) { closed[h] = false; continue; }
+            if (!s.valid || s.squeeze < (closed[h] ? 0.35f : 0.6f)) { closed[h] = false; rate[h] = 0; continue; }
             Q q = ToQ(s.grip.orientation);
-            V3 f = QRot(q, {0, 0, -1}), up = QRot(q, {0, 1, 0}), ref = Norm(V3{0, 1, 0} - f * f.y, {0, 1, 0});
-            float roll = atan2f(Dot(Cross(ref, up), f), Dot(ref, up));
-            if (!closed[h]) { closed[h] = true; rollWas[h] = roll; ticked[h] = 0; continue; }
-            float d = WrapRad(roll - rollWas[h]);
-            rollWas[h] = roll;
-            if (fabsf(d) > 0.6f * kDeg) { turnDir = d > 0 ? 1 : 3; turningUntil = now + 0.12; }
-            ticked[h] += d;
-            if (fabsf(ticked[h]) > 20 * kDeg) { ticked[h] = 0; XrHaptic(h, 0.35f, 0.02f); }
+            if (!closed[h]) { closed[h] = true; was[h] = q; rate[h] = tick[h] = 0; continue; }
+            Q d = QMul(q, QConj(was[h]));
+            if (d.w < 0) d = {-d.x, -d.y, -d.z, -d.w};
+            was[h] = q;
+            float twist = 2 * atan2f(Dot({d.x, d.y, d.z}, QRot(q, {0, 0, -1})), d.w); /* (+: clockwise as you look along the hand) */
+            /* (round the wheel: what the hand went about its middle, as you look at it; the greater of the two counts) */
+            V3 r = p[h] - wheel, moved = p[h] - was_[h];
+            r = r - axis * Dot(r, axis);
+            was_[h] = p[h];
+            float round = middle && step > 0 && Len(r) > 0.06f ? Dot(Cross(r, moved), axis) / Dot(r, r) : 0;
+            if (fabsf(round) > fabsf(twist)) twist = round;
+            if (dt > 0) rate[h] += (twist / dt - rate[h]) * Clampf(dt / 0.12f, 0, 1);
+            tick[h] += twist;
+            if (fabsf(tick[h]) >= 30 * kDeg) { tick[h] = 0; XrHaptic(h, 0.35f, 0.02f); }
+            if (fabsf(rate[h]) > 25 * kDeg)
+            {
+                int way = rate[h] > 0 ? 1 : 3;
+                static int logs;
+                if ((way != twistWay || now >= twistUntil) && logs++ < 40)
+                    LOG("interact: the %s hand twists %s (%.0f deg/s): %s held", h ? "right" : "left", way == 1 ? "clockwise" : "anticlockwise",
+                        (double)(fabsf(rate[h]) / kDeg), way == 1 ? "right" : "left");
+                twistWay = way;
+                twistUntil = now + 0.5;
+                g_lastArrow = way;
+                g_lastArrowAt = now;
+            }
         }
-        if (now < turningUntil && dir < 0) dir = turnDir;
-        HoldArrow(dir >= 0 ? dir : now >= g_keyFrom && now < g_keyUntil ? g_keyDir : -1);
+        if (now < twistUntil) twistDir = twistWay;
+    }
+    /* at a valve: the left grip left, the right one right (the user: "simple") - a tick in that hand while it turns */
+    int gripDir = -1;
+    if (g_at == AT_VALVE)
+    {
+        bool l = L.valid && L.squeeze > 0.6f, r = R.valid && R.squeeze > 0.6f;
+        static double tickAt;
+        if (l != r)
+        {
+            gripDir = r ? 1 : 3;
+            if (now - tickAt > 0.25) { tickAt = now; XrHaptic(r ? 1 : 0, 0.3f, 0.02f); }
+            static int logs, was = -1;
+            if (gripDir != was && logs++ < 40) LOG("interact: the valve turns %s (the %s grip)", r ? "right" : "left", r ? "right" : "left");
+            was = gripDir;
+            g_lastArrow = gripDir;
+            g_lastArrowAt = now;
+        }
+        twistDir = -1;
+    }
+    int arrow = dir >= 0 ? dir : gripDir >= 0 ? gripDir : twistDir >= 0 ? twistDir : now >= g_keyFrom && now < g_keyUntil ? g_keyDir : -1;
+    if (g_at)
+    {
+        HoldArrow(arrow);
+        /* (a valve reads the movement keys: where right and left are other keys than the arrows, those are held too) */
+        if (g_cfg.keyRight.code != g_cfg.keyArrowRight.code) InputHold(g_cfg.keyRight, arrow == 1);
+        if (g_cfg.keyLeft.code != g_cfg.keyArrowLeft.code) InputHold(g_cfg.keyLeft, arrow == 3);
         InputHold(g_cfg.keyInteract, L.button2 || R.button1);
         if (R.button2) g_buttons |= PAD_B;
     }
     else
     {
         static const WORD kDpad[4] = {PAD_DUP, PAD_DRIGHT, PAD_DDOWN, PAD_DLEFT};
-        int hold = dir >= 0 ? dir : now >= g_keyFrom && now < g_keyUntil ? g_keyDir : -1;
-        if (hold >= 0) g_buttons |= kDpad[hold];
+        if (arrow >= 0) g_buttons |= kDpad[arrow];
         /* the A that takes the terminal: yours if you press it first, else the mod's */
         if (R.button1) g_autoA = false;
         if (g_autoA && g_active && now - g_beganAt >= kAutoA)
@@ -240,16 +365,18 @@ void TerminalFrame(const InputState& in, double now)
         }
         if (R.button1) g_buttons |= PAD_A;
         if (R.button2) g_buttons |= PAD_B;
-        g_lx = (int16_t)(Clampf(L.stick.x, -1, 1) * 32767.0f);
-        g_ly = (int16_t)(Clampf(L.stick.y, -1, 1) * 32767.0f);
+        g_lx = (int16_t)(Clampf(twistDir == 1 ? 1.0f : twistDir == 3 ? -1.0f : L.stick.x, -1, 1) * 32767.0f); /* (a valve: the pad's stick) */
+        g_ly = (int16_t)(Clampf(twistDir >= 0 ? 0.0f : L.stick.y, -1, 1) * 32767.0f);
     }
 
-    /* the card: 0.75 m out, 28 degrees below where you looked as it came on, facing you */
+    /* the card: 0.85 m out, 24 degrees ABOVE the horizon the way you looked as it came on, facing you. A terminal's screen is
+     * below the eyes: up to 0.33 the card stood 28 degrees below the gaze, on the screen itself (the user: "the windows with
+     * the control instructions are at the same height as the terminal, blocking the view, set them higher or lower"). */
     if (!g_cardPlaced && in.valid)
     {
         V3 eye = ToV(in.head.position), fwd = QRot(ToQ(in.head.orientation), {0, 0, -1});
         V3 flat = Norm({fwd.x, 0, fwd.z}, {0, 0, -1});
-        V3 c = eye + flat * (0.75f * cosf(28 * kDeg)) + V3{0, -0.75f * sinf(28 * kDeg), 0};
+        V3 c = eye + flat * (0.85f * cosf(24 * kDeg)) + V3{0, 0.85f * sinf(24 * kDeg), 0};
         V3 toEye = Norm(eye - c, {0, 0, 1});
         V3 right = Norm(Cross({0, 1, 0}, toEye), {1, 0, 0});
         g_cardPose = Pose(right, Norm(Cross(toEye, right), {0, 1, 0}), toEye, c);

@@ -106,6 +106,12 @@ static int MonitorDraw(void*, const HfDraw* d, const HfInput* in, float)
         a = "Windows Settings, System, Display, Graphics: add helldivers2.exe, High performance.";
         b = "Then start the game again.";
     }
+    else if (why == XR_OFF_NOFRAMES)
+    {
+        title = "VR GETS NO PICTURE: ANOTHER PROGRAM HOLDS THE GAME'S";
+        a = what;
+        b = "Close it (look in the system tray too) or turn its overlay off, then start the game again.";
+    }
     else if (why == XR_OFF_ENDED)
     {
         title = "THE HEADSET'S SOFTWARE ENDED VR";
